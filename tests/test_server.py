@@ -25,7 +25,7 @@ os.environ.setdefault("TELEGRAM_SESSION_STRING", _dummy_session_string())
 
 import telegram_mcp_ag
 from telegram_mcp_ag import server
-from telegram_mcp_ag.config import download_media_enabled
+from telegram_mcp_ag.config import tool_exposed
 from telegram_mcp_ag.server import (
     SUPPORTED_MEDIA_KINDS,
     _chunk_message_entries,
@@ -161,17 +161,23 @@ def test_quota_exhausted_message_includes_reset_date_when_known():
         "all-send_message",
         "all-download_media",
         "READ-ONLY+Download_Media",
+        "none+download_media",
+        "none+send_message",
+        "none+export_chat_history",
+        "read-only+export_chat_history",
+        "all-download_media,export_chat_history",
     ],
 )
-def test_download_media_enabled_agrees_with_upstream(mode):
+@pytest.mark.parametrize("tool", ["download_media", "export_chat_history"])
+def test_tool_exposed_agrees_with_upstream(mode, tool):
     from telegram_mcp import runtime
 
     parsed = runtime._parse_exposed_tools_mode(mode)
-    exposed = (parsed.base == "all" or "download_media" in parsed.allowlist) and (
-        "download_media" not in parsed.exclusions
+    exposed = (parsed.base == "all" or tool in parsed.allowlist) and (
+        tool not in parsed.exclusions
     )
 
-    assert download_media_enabled(mode) is exposed
+    assert tool_exposed(mode, tool) is exposed
 
 
 # ---------------------------------------------------------------------------

@@ -359,8 +359,17 @@ def test_ensure_download_lines_ignores_an_unwritable_file(tmp_path, monkeypatch)
     _ensure_default_lines(config_path)  # must not raise
 
 
-@pytest.mark.parametrize("mode", ["read-only", "all-download_media", "read-only+send_message", ""])
-def test_ensure_download_lines_writes_nothing_without_download_media(tmp_path, mode):
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "read-only",
+        "all-download_media,export_chat_history",
+        "read-only+send_message",
+        "none+send_message",
+        "",
+    ],
+)
+def test_ensure_download_lines_writes_nothing_without_file_tools(tmp_path, mode):
     config_path = tmp_path / "config.env"
     config_path.write_text(f"TELEGRAM_EXPOSED_TOOLS={mode}\n", encoding="utf-8")
 
@@ -400,6 +409,46 @@ def test_ensure_download_lines_follows_the_environment_over_the_file(tmp_path, m
 )
 def test_download_media_enabled(mode, expected):
     assert config.download_media_enabled(mode) is expected
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("read-only", False),
+        ("read-only+download_media", True),
+        ("read-only+export_chat_history", True),
+        ("none+export_chat_history", True),
+        ("none+download_media", True),
+        ("none+send_message", False),
+        ("all", True),
+        # export_chat_history stays when only download_media is excluded.
+        ("all-download_media", True),
+        ("all-download_media,export_chat_history", False),
+        ("read-only+export_chat_history-export_chat_history", False),
+        ("nonsense", False),
+        (None, False),
+    ],
+)
+def test_file_tools_enabled(mode, expected):
+    assert config.file_tools_enabled(mode) is expected
+
+
+@pytest.mark.parametrize(
+    "mode", ["none+download_media", "none+download_media,send_message", "none+send_message"]
+)
+def test_download_media_enabled_reads_the_none_allowlist(mode):
+    assert config.download_media_enabled(mode) is ("download_media" in mode)
+
+
+def test_ensure_download_lines_for_export_alone(tmp_path):
+    config_path = tmp_path / "config.env"
+    config_path.write_text(
+        "TELEGRAM_EXPOSED_TOOLS=read-only+export_chat_history\n", encoding="utf-8"
+    )
+
+    _ensure_default_lines(config_path)
+
+    assert "TELEGRAM_ALLOWED_ROOTS" in config.dotenv_values(config_path)
 
 
 def test_write_values_creates_an_owner_only_file(tmp_path):

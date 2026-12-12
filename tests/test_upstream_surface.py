@@ -33,7 +33,14 @@ print(json.dumps({
 """
 
 # Upstream tools hidden by this package even though read-only mode lets them through.
-EXPECTED_HIDDEN = {"transcribe_voice", "open_photo", "wait_for_events", "incoming_feed_status"}
+EXPECTED_HIDDEN = {
+    "transcribe_voice",
+    "open_photo",
+    "wait_for_events",
+    "incoming_feed_status",
+    "view_video",
+    "prepare_upload",
+}
 
 EXPECTED_READ_ONLY_TOOLS = {
     "check_transcription_access",
@@ -42,10 +49,12 @@ EXPECTED_READ_ONLY_TOOLS = {
     "get_banned_users",
     "get_blocked_users",
     "get_bot_info",
+    "get_channel_stats",
     "get_chat",
     "get_chatlist_invite",
     "get_chats",
     "get_common_chats",
+    "get_community_chats",
     "get_contact_chats",
     "get_contact_ids",
     "get_custom_emoji_pack",
@@ -67,8 +76,10 @@ EXPECTED_READ_ONLY_TOOLS = {
     "get_message_link",
     "get_message_reactions",
     "get_message_read_by",
+    "get_message_stats",
     "get_messages",
     "get_messages_after",
+    "get_messages_after_batch",
     "get_participants",
     "get_photo_sheet",
     "get_pinned_messages",
@@ -81,7 +92,9 @@ EXPECTED_READ_ONLY_TOOLS = {
     "get_user_status",
     "inspect_document",
     "list_accounts",
+    "list_calls",
     "list_chats",
+    "list_communities",
     "list_contact_aliases",
     "list_contacts",
     "list_folders",
@@ -91,11 +104,13 @@ EXPECTED_READ_ONLY_TOOLS = {
     "list_photos",
     "list_topics",
     "preview_custom_emoji",
+    "resolve_phone",
     "resolve_username",
     "search_contacts",
     "search_global",
     "search_messages",
     "search_public_chats",
+    "search_public_posts",
     "transcribe_voice_messages",
     "wait_for_new_message",
     "wait_for_settled_message",
@@ -134,7 +149,12 @@ def test_download_media_is_added_by_the_download_mode():
     assert tools == set(EXPECTED_READ_ONLY_TOOLS) | {"download_media"}
 
 
-def test_download_folder_is_set_up_only_when_download_media_is_exposed(tmp_path):
+def test_file_tools_are_added_only_by_name():
+    tools = set(_probe("read-only+download_media,export_chat_history")["tools"])
+    assert tools == set(EXPECTED_READ_ONLY_TOOLS) | {"download_media", "export_chat_history"}
+
+
+def test_download_folder_is_set_up_only_when_a_file_tool_is_exposed(tmp_path):
     # A home of its own: loading the config writes the folder keys into it, and
     # a file shared with the next probe would carry them over.
     def probe(mode, name):
@@ -143,9 +163,11 @@ def test_download_folder_is_set_up_only_when_download_media_is_exposed(tmp_path)
         return _probe(mode, HOME=str(home), USERPROFILE=str(home))
 
     assert probe("read-only", "a")["roots"] is None
-    assert probe("all-download_media", "b")["roots"] is None
+    assert probe("all-download_media,export_chat_history", "b")["roots"] is None
     assert probe("read-only+download_media", "c")["roots"]
     assert probe("all", "d")["roots"]
+    assert probe("read-only+export_chat_history", "e")["roots"]
+    assert probe("none+download_media", "f")["roots"]
 
 
 def test_read_only_is_the_default_when_the_mode_is_missing_or_blank(tmp_path):
@@ -184,7 +206,14 @@ def test_hidden_tools_stay_hidden_in_all_mode():
 
 def test_write_tools_are_absent_in_read_only_mode():
     tools = set(_probe("read-only")["tools"])
-    assert not {"send_message", "delete_message", "mark_as_read", "download_media"} & tools
+    assert not {
+        "send_message",
+        "delete_message",
+        "mark_as_read",
+        "download_media",
+        "export_chat_history",
+        "edit_message_media",
+    } & tools
 
 
 def test_upstream_transcription_cannot_be_turned_back_on():

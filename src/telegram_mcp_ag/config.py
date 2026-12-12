@@ -465,6 +465,9 @@ def set_default_account(label: Optional[str], config_path: Optional[Path] = None
 DEFAULT_EXPOSED_TOOLS = "read-only"
 DOWNLOAD_SUBDIR = "Telegram"
 DOWNLOAD_TOOL = "download_media"
+EXPORT_TOOL = "export_chat_history"
+# Tools that write files into the allowed folders; the read-only mode hides both.
+FILE_TOOLS = (DOWNLOAD_TOOL, EXPORT_TOOL)
 _DOWNLOADS_FOLDER_ID = "{374DE290-123F-4565-9164-39C4925E467B}"
 
 
@@ -552,16 +555,19 @@ def download_defaults() -> dict:
     return values
 
 
-def download_media_enabled(mode: Optional[str]) -> bool:
-    """Whether a ``TELEGRAM_EXPOSED_TOOLS`` value leaves ``download_media`` registered.
+def tool_exposed(mode: Optional[str], tool: str) -> bool:
+    """Whether a ``TELEGRAM_EXPOSED_TOOLS`` value leaves ``tool`` registered.
 
-    Mirrors upstream's grammar (``all`` or ``read-only``, then ``+tool,tool`` for
-    ``read-only`` only, then ``-tool,tool``), so that the folders are set up
-    exactly when the tool exists. tests/test_server.py checks it against upstream.
-    An invalid value is "no": upstream rejects it at startup anyway.
+    Only for tools that the ``read-only`` base hides (``download_media``,
+    ``export_chat_history``): it does not know which tools are read-only.
+    Mirrors upstream's grammar (``all``, ``read-only`` or ``none``, then
+    ``+tool,tool`` for ``read-only`` and ``none``, then ``-tool,tool``), so that
+    the folders are set up exactly when such a tool exists. tests/test_server.py
+    checks it against upstream. An invalid value is "no": upstream rejects it at
+    startup anyway.
     """
     value = (mode or "").strip().lower()
-    for base in ("read-only", "all"):
+    for base in ("read-only", "none", "all"):
         rest = value[len(base) :]
         if value.startswith(base) and rest[:1] in ("", "+", "-"):
             break
@@ -578,9 +584,23 @@ def download_media_enabled(mode: Optional[str]) -> bool:
         exclusions = names(tail) if separator else []
     elif rest.startswith("-"):
         exclusions = names(rest[1:])
-    if DOWNLOAD_TOOL in exclusions:
+    if tool in exclusions:
         return False
-    return base == "all" or DOWNLOAD_TOOL in allowlist
+    return base == "all" or tool in allowlist
+
+
+def download_media_enabled(mode: Optional[str]) -> bool:
+    """Whether a ``TELEGRAM_EXPOSED_TOOLS`` value leaves ``download_media`` registered."""
+    return tool_exposed(mode, DOWNLOAD_TOOL)
+
+
+def file_tools_enabled(mode: Optional[str]) -> bool:
+    """Whether any tool that writes files into the allowed folders is registered.
+
+    ``download_media`` and ``export_chat_history`` both write only inside the
+    allowed roots, so the folders are set up when either one is exposed.
+    """
+    return any(tool_exposed(mode, tool) for tool in FILE_TOOLS)
 
 
 def _effective_exposed_tools(file_values: dict) -> str:
@@ -595,7 +615,7 @@ def _ensure_default_lines(config_path: Path, present: dict) -> None:
     """Add the settings that ``config_path`` lacks, in a single write.
 
     ``present`` is what the file holds now. Always the exposure mode; the
-    download-folder keys only when ``download_media`` is exposed, since otherwise
+    download-folder keys only when a tool of ``FILE_TOOLS`` is exposed, since otherwise
     they would only create a stray folder and a system access prompt. Creates
     the file if there is none: the login flow and hand-written files don't
     include these lines either. Each key is judged on its own: one already in the
@@ -606,7 +626,7 @@ def _ensure_default_lines(config_path: Path, present: dict) -> None:
     wanted = {}
     if "TELEGRAM_EXPOSED_TOOLS" not in present:
         wanted["TELEGRAM_EXPOSED_TOOLS"] = DEFAULT_EXPOSED_TOOLS
-    if download_media_enabled(_effective_exposed_tools({**present, **wanted})):
+    if file_tools_enabled(_effective_exposed_tools({**present, **wanted})):
         wanted.update({k: v for k, v in download_defaults().items() if k not in present})
     if not wanted:
         return

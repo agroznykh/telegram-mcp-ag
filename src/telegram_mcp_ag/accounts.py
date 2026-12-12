@@ -98,8 +98,8 @@ def _account_aware(fn: Callable) -> Callable:
     return fn
 
 
-def with_account(readonly: bool = False):
-    """Drop-in for upstream's ``with_account``; ``readonly`` is the flag upstream passes.
+def with_account(readonly: bool = False, *, returns_chat_data: bool = False):
+    """Drop-in for upstream's ``with_account``, with the flags upstream passes.
 
     The wrapped function must take ``account`` as a keyword (it is how FastMCP
     passes it) and is always called with the canonical label of one account.
@@ -107,25 +107,60 @@ def with_account(readonly: bool = False):
     user who has one. The chosen account is connected here, before the call, if
     it is not yet. A text instead of a call is a normal tool answer: every tool
     this wraps returns ``str``.
+
+    What upstream's wrapper does around the single-account call is kept, since
+    replacing the decorator would otherwise switch it off for every tool:
+
+    - the floodgate: a call over the local rate limit is answered with a
+      "wait N seconds" text instead of reaching Telegram, and real flood waits
+      feed the per-tool breaker;
+    - the chat blocklist redaction of write actions (``returns_chat_data``
+      tools are reads that require an explicit account, so they are not
+      redacted; here they are treated like any other non-``readonly`` tool and
+      never fall back to the default account).
     """
 
     def decorator(fn: Callable):
         @wraps(fn)
         async def wrapper(*args, **kwargs):
-            label, answer = resolve(kwargs.get("account"), readonly)
-            if answer is not None:
-                return answer
-            if label is not None:
-                kwargs["account"] = label
-                # Connected on first use, one account at a time (connections.py).
-                unavailable = await _connections.ensure_account_ready(label)
-                if unavailable is not None:
-                    return unavailable
-            token = current_account.set(label)
+            redaction = None if readonly or returns_chat_data else [False]
+            policy_token = _runtime._chat_policy_action.set(redaction)
             try:
-                return await fn(*args, **kwargs)
+                label, answer = resolve(kwargs.get("account"), readonly)
+                if answer is not None:
+                    return answer
+                if label is not None:
+                    # Gated before any client work, as upstream does.
+                    defer = _runtime._floodgate_defer(fn.__name__, label)
+                    if defer is not None:
+                        seconds, suspended = defer
+                        if not suspended:
+                            # No call was made: release a breaker trial this check granted.
+                            _runtime._floodgate_settle(fn.__name__, label, "")
+                        return _runtime._floodgate_rate_limited_message(fn.__name__, seconds)
+                    kwargs["account"] = label
+                    # Connected on first use, one account at a time (connections.py).
+                    unavailable = await _connections.ensure_account_ready(label)
+                    if unavailable is not None:
+                        return unavailable
+                token = current_account.set(label)
+                gate_token = _runtime._CURRENT_ACCOUNT.set(label)
+                result = None
+                try:
+                    result = await fn(*args, **kwargs)
+                    if redaction and redaction[0]:
+                        return "Action response omitted because the chat is blocklisted."
+                    return result
+                except _runtime.TelegramRateLimitedError as exc:
+                    result = _runtime.log_and_format_error(fn.__name__, exc)
+                    return result
+                finally:
+                    if label is not None:
+                        _runtime._floodgate_settle(fn.__name__, label, result)
+                    _runtime._CURRENT_ACCOUNT.reset(gate_token)
+                    current_account.reset(token)
             finally:
-                current_account.reset(token)
+                _runtime._chat_policy_action.reset(policy_token)
 
         return _account_aware(wrapper)
 
