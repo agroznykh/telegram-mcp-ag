@@ -1,0 +1,74 @@
+# TODO: пересылка с расписанием и обновление апстрима
+
+Статус: не начат (план записан 2026-12-12). Код не менялся.
+
+Цель: при пересылке можно скрыть подпись и сделать сообщение отложенным; у нас
+появляется замена медиа в отправленном сообщении и остальные полезные новинки
+апстрима. Апстрим сейчас закреплён на v3.3.5 (`208d067`, 2026-11-06); на момент
+записи свежий — v3.5.11 (`9b55c78`, 639 коммитов сверху).
+
+Этапы идут по порядку: A → B → C → D → E.
+
+## Этап A. PR в апстрим: `drop_media_captions` и `schedule_date` при пересылке
+
+Сейчас у `forward_message` и `forward_messages` есть `drop_author` (скрыть
+отправителя), `silent`, `send_as`, `topic_id`. Нет `drop_media_captions` (скрыть
+подпись) и `schedule_date` (отложенная отправка) — ни у нас, ни в свежем апстриме.
+Протокол их поддерживает: в `ForwardMessagesRequest` (Telethon 1.45) есть оба поля.
+
+- Форк `chigwell/telegram-mcp`, ветка, PR. Коммиты и описание — на английском.
+- Оба параметра — в `forward_message`, `forward_messages` и общую
+  `_forward_with_options` (`telegram_mcp/tools/messages.py`); их наличие включает
+  путь через `ForwardMessagesRequest`, как сейчас `drop_author`.
+- Дата — тем же разбором, что у `send_scheduled_message` (`parse_schedule_date`).
+- Тесты в стиле апстрима; описание параметров в docstring.
+- Дождаться слияния и релиза апстрима с этим PR — от него зависит этап B.
+
+## Этап B. Обновление апстрима до релиза с PR
+
+Найдено при пробной сборке на v3.5.11 (тесты целиком не прогонялись):
+
+- `with_account` апстрима получил параметр `returns_chat_data` — наша замена в
+  `accounts.py` падает при импорте. Принять параметр.
+- Новые модули `telegram_mcp.tools.stats` и `communities` — добавить в список
+  модулей, где подменяется `log_and_format_error` (`server.py`).
+- Режим `none+tool,tool` в `TELEGRAM_EXPOSED_TOOLS` — научить
+  `config.download_media_enabled()` его понимать, иначе при `none+download_media`
+  папка загрузок не настроится.
+- Блокировки сессий изменились несовместимо (`feat(sessions)!`) — проверить наш
+  `TELEGRAM_SESSION_LOCK=shared`.
+- После правки `with_account` тесты зависли — найти причину.
+- `tests/test_upstream_surface.py` и `_HIDDEN_UPSTREAM_TOOLS` — по решениям этапа C.
+
+## Этап C. Какие новые инструменты показывать
+
+- Показывать (только чтение): `search_public_posts`, `list_calls`,
+  `list_communities`, `get_community_chats`, `get_channel_stats`,
+  `get_message_stats`, `resolve_phone`.
+- `edit_message_media` — там же, где `edit_message` (изменяющий).
+- Скрыть `view_video`: нужен `ffmpeg` на машине пользователя, звук расшифровывает
+  движком апстрима в обход нашей проверки квоты (инвариант 4).
+- Скрыть `prepare_upload`: работает только с HTTP-транспортом, у нас stdio.
+- `export_chat_history` — как `download_media` (решение владельца 2026-12-12):
+  в режиме по умолчанию его нет, включается только вручную, например
+  `read-only+download_media,export_chat_history`; установщики значение не трогают.
+  Причина та же: путь к файлу выбирает ассистент, возможна перезапись, а
+  установщик заранее одобряет вызовы. Пишет только в разрешённые папки — значит,
+  `download_media_enabled()` (настройка папок) должен срабатывать и на него.
+  Отразить в `README.md`, `SECURITY.md`, `TECHNICAL.md`, инварианте 1 `CLAUDE.md`.
+
+## Этап D. Скилл `telegram-digest`
+
+- «Кто ждёт моего ответа» — `list_chats(include_last_message=true)` одним
+  вызовом вместо `get_history(limit=1)` на каждый чат (признак `out` приходит не
+  всегда — где его нет, дочитать чат).
+- Сообщение по ссылке или старое сообщение из ответа — `get_messages(message_ids=…)`.
+- Темы форумов — `topic_id` в `get_messages`/`list_messages`/`search_messages`.
+- `export_chat_history` — если по этапу C он доступен.
+- Пересылка с `drop_media_captions` и `schedule_date` — в разделе отправки.
+
+## Этап E. Документация и релиз
+
+- `CHANGELOG.md`, «Что умеет сейчас», `README.md`, `TECHNICAL.md`, `SECURITY.md`
+  (если меняется режим по умолчанию).
+- Версия в `pyproject.toml` и `__init__.py`, тег.
