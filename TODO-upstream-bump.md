@@ -11,6 +11,9 @@
 
 ## Этап A. PR в апстрим: `drop_media_captions` и `schedule_date` при пересылке
 
+Статус: PR открыт — https://github.com/chigwell/telegram-mcp/pull/617 (ветка
+`feat/forward-captions-schedule` в форке `agroznykh/telegram-mcp`), ждёт ревью.
+
 Сейчас у `forward_message` и `forward_messages` есть `drop_author` (скрыть
 отправителя), `silent`, `send_as`, `topic_id`. Нет `drop_media_captions` (скрыть
 подпись) и `schedule_date` (отложенная отправка) — ни у нас, ни в свежем апстриме.
@@ -37,7 +40,15 @@
   папка загрузок не настроится.
 - Блокировки сессий изменились несовместимо (`feat(sessions)!`) — проверить наш
   `TELEGRAM_SESSION_LOCK=shared`.
-- После правки `with_account` тесты зависли — найти причину.
+- **FloodGate.** Апстрим добавил локальный ограничитель частоты запросов
+  (`TELEGRAM_FLOODGATE`, по умолчанию включён): он встроен в апстримный
+  `with_account` и в `_CURRENT_ACCOUNT`. Наша замена `with_account` его обходит —
+  защита от бана за частые запросы у нас молча не заработает. Встроить её в
+  `accounts.with_account` (или вызывать апстримный декоратор внутри нашего).
+- **Зависание тестов** — это FloodGate: между тестами счётчики не сбрасываются, и
+  вызовы ждут ~60 секунд (`test_account_selection`, `test_lazy_connect`,
+  `test_lost_account`, `test_installer_accounts`, `test_rich_buttons`). Нужна
+  фикстура сброса, как `_reset_floodgate` в `tests/conftest.py` апстрима.
 - `tests/test_upstream_surface.py` и `_HIDDEN_UPSTREAM_TOOLS` — по решениям этапа C.
 
 ## Этап C. Какие новые инструменты показывать
