@@ -425,3 +425,64 @@ def _top_level_args(args: str) -> int:
 def _enclosing_def(text: str, position: int) -> str:
     names = re.findall(r"^\s*(?:async\s+)?def\s+(\w+)", text[:position], flags=re.MULTILINE)
     return names[-1] if names else "<module>"
+
+
+# Upstream's floodgate lives in its with_account, which ours replaces: ours has
+# to gate every call itself, under the label the call goes to.
+def test_floodgate_deferral_answers_before_any_account_is_reached():
+    script = (
+        _PREAMBLE
+        + """
+gated, settled = [], []
+runtime._floodgate_defer = lambda name, label: gated.append((name, label)) or (42.0, False)
+runtime._floodgate_settle = lambda name, label, result: settled.append((name, label))
+result = call('get_chats', account='Work')
+result["gated"], result["settled"] = gated, settled
+print(json.dumps(result))
+"""
+    )
+    result = _run(script)
+    assert result["reached"] == []
+    assert "Rate limit exceeded (FloodGate)" in result["out"]
+    assert "42 seconds" in result["out"]
+    assert result["gated"] == [["get_chats", "work"]]
+    # A deferral that is not a breaker suspension releases the trial it was granted.
+    assert result["settled"] == [["get_chats", "work"]]
+
+
+def test_floodgate_counts_the_call_under_the_account_it_goes_to():
+    script = (
+        _PREAMBLE
+        + """
+gated, settled, seen = [], [], []
+runtime._floodgate_defer = lambda name, label: gated.append(label)
+runtime._floodgate_settle = lambda name, label, result: settled.append(label)
+def recording_get_client(account=None):
+    seen.append(runtime._CURRENT_ACCOUNT.get())
+    return fake_get_client(account)
+chats.get_client = recording_get_client
+result = call('get_chats')
+result.update(gated=gated, settled=settled, seen=seen, after=runtime._CURRENT_ACCOUNT.get())
+print(json.dumps(result))
+"""
+    )
+    result = _run(script, TELEGRAM_DEFAULT_ACCOUNT="personal")
+    assert result["reached"] == ["personal"]
+    assert result["gated"] == result["settled"] == result["seen"] == ["personal"]
+    assert result["after"] is None
+
+
+def test_question_for_the_account_is_not_counted_by_the_floodgate():
+    script = (
+        _PREAMBLE
+        + """
+gated = []
+runtime._floodgate_defer = lambda name, label: gated.append(label)
+result = call('get_chats')
+result["gated"] = gated
+print(json.dumps(result))
+"""
+    )
+    result = _run(script)
+    assert result["reached"] == [] and "account" in result["out"]
+    assert result["gated"] == []

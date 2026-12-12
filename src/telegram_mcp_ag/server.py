@@ -4,6 +4,7 @@ import asyncio
 import importlib
 import json
 import os
+import pkgutil
 import shutil
 import sys
 import tempfile
@@ -59,16 +60,17 @@ if not os.environ.get("TELEGRAM_SESSION_LOCK", "").strip():
 
 # Upstream exposes every tool, sending messages included, when this is unset. A
 # session is full access to the account, so anything wider must be asked for.
-# Writing a file to the user's disk (download_media) is opt-in: the value
-# "read-only+download_media". A blank value is "not set" here too (see
-# config.load).
+# Writing a file to the user's disk (download_media, export_chat_history) is
+# opt-in: e.g. the value "read-only+download_media,export_chat_history". A blank
+# value is "not set" here too (see config.load).
 if not os.environ.get("TELEGRAM_EXPOSED_TOOLS", "").strip():
     os.environ["TELEGRAM_EXPOSED_TOOLS"] = _config.DEFAULT_EXPOSED_TOOLS
 
-# Folders for download_media, for when config.env could not be written. Same
-# values config.load() puts in the file; a blank value is "not set". Only when
-# the tool is exposed: otherwise upstream would still create the folder.
-if _config.download_media_enabled(os.environ["TELEGRAM_EXPOSED_TOOLS"]):
+# Folders for download_media and export_chat_history, for when config.env could
+# not be written. Same values config.load() puts in the file; a blank value is
+# "not set". Only when one of them is exposed: otherwise upstream would still
+# create the folder.
+if _config.file_tools_enabled(os.environ["TELEGRAM_EXPOSED_TOOLS"]):
     for _key, _value in _config.download_defaults().items():
         if not os.environ.get(_key, "").strip():
             os.environ[_key] = _value
@@ -278,20 +280,13 @@ def _patch_log_and_format_error():
         return original(function_name, error, prefix=prefix, user_message=user_message, **kwargs)
 
     _runtime.log_and_format_error = patched
-    for _mod_name in (
-        "accounts",
-        "chats",
-        "contacts",
-        "custom_emoji",
-        "events",
-        "folders",
-        "groups",
-        "media",
-        "messages",
-        "profile",
-    ):
+    # Every module of the package, not a fixed list: upstream adds tool modules
+    # (stats, communities...) and a missed one would keep the unpatched name.
+    import telegram_mcp.tools as _tools_package
+
+    for _mod_info in pkgutil.iter_modules(_tools_package.__path__):
         try:
-            _mod = importlib.import_module(f"telegram_mcp.tools.{_mod_name}")
+            _mod = importlib.import_module(f"telegram_mcp.tools.{_mod_info.name}")
         except ImportError:
             continue
         if hasattr(_mod, "log_and_format_error"):
@@ -304,15 +299,26 @@ log_and_format_error = _patch_log_and_format_error()
 
 
 # Upstream tools that stay unregistered in every exposure mode, read-only
-# included. They are annotated readOnlyHint=True, so `read-only` would let them
-# through:
+# included. All but prepare_upload are annotated readOnlyHint=True, so
+# `read-only` would let them through:
 #   transcribe_voice      duplicates transcribe_voice_messages; see TELEGRAM_TRANSCRIBE above.
 #   open_photo            takes `save_path` and writes the photo to disk -- a write
 #                         path hiding behind a read-only annotation.
 #   wait_for_events,      the incoming-message event feed for chat bridges; nothing
 #   incoming_feed_status  here consumes it, and it can mirror messages to a file.
+#   view_video            needs ffmpeg on the user's machine and transcribes the sound
+#                         with upstream's engine, past the quota check of ours.
+#   prepare_upload        an upload URL for a client on another machine; works only
+#                         with the HTTP transport, and we run over stdio.
 _HIDDEN_UPSTREAM_TOOLS = frozenset(
-    {"transcribe_voice", "open_photo", "wait_for_events", "incoming_feed_status"}
+    {
+        "transcribe_voice",
+        "open_photo",
+        "wait_for_events",
+        "incoming_feed_status",
+        "view_video",
+        "prepare_upload",
+    }
 )
 
 
