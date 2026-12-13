@@ -213,7 +213,12 @@ def test_write_tools_are_absent_in_read_only_mode():
         "download_media",
         "export_chat_history",
         "edit_message_media",
+        "report_spam",
     } & tools
+
+
+def test_all_mode_exposes_report_spam():
+    assert "report_spam" in set(_probe("all")["tools"])
 
 
 def test_upstream_transcription_cannot_be_turned_back_on():
