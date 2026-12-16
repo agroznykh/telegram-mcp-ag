@@ -1,6 +1,6 @@
 # План: расшифровка голосовых под лимитом Telegram
 
-Статус: фаза 01 — PR открыт: https://github.com/chigwell/telegram-mcp/pull/640, ждёт ревью автора апстрима.
+Статус: фаза 01 — PR открыт: https://github.com/chigwell/telegram-mcp/pull/640; автор апстрима запросил правки (16.12.2026), доработка — чаты 4–6 в `01-upstream-floodgate.md` (Р-8…Р-12).
 
 ## Цель
 

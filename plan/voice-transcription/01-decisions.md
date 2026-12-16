@@ -92,6 +92,10 @@
 
 ## Р-5. Внутренние повторы Telethon не считаются — принятое ограничение
 
+> **Пересмотрено 16.12.2026** после ревью автора апстрима (CHANGES_REQUESTED): каждый
+> реальный запрос, включая повторы Telethon, берёт слот, FloodWait не просыпается — см. **Р-9**.
+> Текст ниже — исходное решение, оставлен для следа.
+
 - Telethon 1.45 (`client/users.py`, `_call`): на `FLOOD_WAIT_X` при `X <= flood_sleep_threshold`
   (в апстриме `TELEGRAM_FLOOD_SLEEP_THRESHOLD`, по умолчанию 60) сам спит X с и повторяет запрос;
   на `ServerError`/`InterdcCallError`/`TimedOut` и т.п. повторяет до `request_retries` (5) раз
@@ -169,4 +173,235 @@ worktree; пришлось явно просить `git -C <worktree>` и пол
 - **Отклонено: при потере обновления вызов всегда ждёт полные 30 с (промежуточный запрос на
   10-й секунде).** 30 с и «один запасной запрос» зафиксированы Р-4; промежуточный запрос
   тратит ещё слот.
+
+---
+
+# Доработка по ревью автора апстрима (16.12.2026)
+
+Ревью chigwell к PR #640 (CHANGES_REQUESTED):
+
+> Please bound automatic transcription prefetch by the tool time budget so message history can
+> still return, and account for or constrain Telethon retries so each underlying transcription
+> request respects the rate limit. Could you please add coverage for both cases?
+
+Оба пункта были в «Not covered» описания PR. Факты ниже проверены по коду ветки (вершина
+`b693b1d`), `upstream/main` = `36a598f` (v3.5.33; два новых коммита трогают только
+`tools/contacts.py::export_contacts`, его тест, версию и `uv.lock`) и исходникам Telethon
+1.45.0 в `.venv` worktree.
+
+## Р-8. Бюджет времени auto-prefetch — дедлайн вызова инструмента
+
+**Факты.**
+- Таймаут инструмента живёт только в `runtime._install_annotation_hook()` →
+  `annotated_handler`: `asyncio.wait_for(original_handler(req), timeout=...)`, где timeout —
+  `_tool_timeout_seconds()` (55 с по умолчанию; `<= 0` → без предела), для
+  `send_local_document` без явной переменной — 1800 с. Дедлайн наружу не передаётся:
+  инструменты, которым он нужен, считают сами от своего старта (`tools/media.py::_Clock`, запас
+  `VIDEO_TIME_MARGIN_SECONDS = 3`; `tools/events.py::_event_wait_ceiling`, запас
+  `_EVENT_WAIT_TOOL_MARGIN_SECONDS = 5`).
+- `prefetch_transcripts` вызывают четыре инструмента в `tools/messages.py` (`get_messages`
+  ~стр. 840, `list_messages` ~2150, `search_messages` ~3884, `get_history` ~4345) — **после**
+  чтения истории (у `list_messages` с `from_date` это может быть долгий `iter_messages`) и
+  **до** `topics_for_messages` и форматирования ответа.
+- Prefetch последовательно обрабатывает до 5 голосовых (`TranscribeBudget`), в движке
+  `telegram` каждое — до ~30 с ожидания обновления плюс запасной запрос. Превышение 55 с →
+  `GEN-TIMEOUT`, история теряется целиком.
+
+**Решение.**
+1. **Источник дедлайна — граница, где таймаут применяется.** В `runtime.py` — `ContextVar`
+   (например `_TOOL_DEADLINE: ContextVar[Optional[float]]`, значение — `loop.time()` момента
+   истечения) и хелпер вида `tool_time_left() -> Optional[float]`. `annotated_handler` ставит
+   переменную перед `wait_for` с тем же `timeout`, что реально применяет (включая исключение
+   для `send_local_document`), и сбрасывает токеном в `finally`; без предела — `None`. Контекст
+   доходит до инструмента: в Python 3.12+ `wait_for` выполняет корутину в той же задаче, в 3.11
+   — в новой задаче с копией текущего контекста; в обоих случаях значение видно
+   (`requires-python >= 3.11`).
+   *Почему не как `_Clock` (отсчёт от старта prefetch):* prefetch вызывается внутри четырёх
+   инструментов после чтения истории; отсчёт от его старта не видит уже потраченного времени.
+   *Почему не параметр `deadline=` в четырёх инструментах:* четыре правки чужих инструментов и
+   четыре места, где его можно забыть. Дедлайн на границе точен и правит одно место.
+2. **Нет дедлайна** (вызов вне MCP-обработчика, тесты, `TELEGRAM_TOOL_TIMEOUT_SECONDS <= 0`) —
+   **поведение как сейчас**: внешнего таймаута, который надо опередить, нет. Существующие тесты
+   не меняются.
+3. **Запас под остаток инструмента** — модульная константа в `transcription.py`, например
+   `_PREFETCH_TOOL_MARGIN_SECONDS = 5.0`, с комментарием: после prefetch инструмент ещё зовёт
+   `topics_for_messages` и форматирует ответ; 5 с — как `_EVENT_WAIT_TOOL_MARGIN_SECONDS`.
+   Срок prefetch = дедлайн − запас.
+4. **Обрезка — жёсткая.** Перед каждым голосовым: срок вышел → `return` (остальные остаются
+   `transcript pending`). Сам `transcribe_cached` — под `asyncio.timeout_at(<срок>)`
+   (рекомендуемая с 3.11 замена `wait_for`: наружу `TimeoutError` только по своему сроку,
+   внешняя отмена проходит как `CancelledError`). `TimeoutError` → `return`. Ловить его **до**
+   `except Exception: continue` — `TimeoutError` подкласс `Exception`, иначе цикл пойдёт
+   дальше.
+5. **Ничего не остаётся висеть** (проверено по коду): отмена внутри `transcribe_cached`
+   отпускает `_transcribe_lock` (`async with` + `finally`, запись `_INFLIGHT_LOCKS`
+   удаляется); обработчик `UpdateTranscribedAudio` снимается в `finally`
+   `_transcribe_via_telegram` (тест на отмену уже есть); ответ на отменённый запрос Telethon
+   отбрасывает (`network/mtprotosender.py`, `if not state.future.cancelled()`); whisper в
+   потоке под `asyncio.shield`, семафор отпускается по завершении потока
+   (`_whisper_in_thread`). Новых задач prefetch не создаёт. В кэш при обрезке ничего не
+   пишется.
+6. **Цена обрезки.** Уже ушедший запрос (слот потрачен) может быть отменён — ответ теряется, но
+   Telegram хранит расшифровку, следующий вызов получит её первым запросом. Для `groq`/`openai`
+   обрезка посреди загрузки может стоить оплаченного вызова — как и сейчас при внешнем
+   таймауте. Порог «не начинать, если осталось мало» не вводим: число было бы выдуманным.
+7. **Явные `transcribe_voice` и `view_video` не меняются** — автор просил про prefetch; их
+   худший случай (~31 с) в пределах 55 с.
+8. **Документация:** в `.env.example` у `TELEGRAM_TRANSCRIBE=auto` («bounded by
+   TELEGRAM_TRANSCRIBE_MAX_VOICES / _MAX_SECONDS per call») дописать «and by the tool timeout
+   (TELEGRAM_TOOL_TIMEOUT_SECONDS)»; docstring `prefetch_transcripts`.
+
+## Р-9. Повторы Telethon: слот на каждую реальную посылку, FloodWait не просыпается
+
+**Факты (Telethon 1.45.0, `client/users.py`).**
+- `__call__(request, ordered=False, flood_sleep_threshold=None)` вызывает
+  `self._call(self._sender, request, ordered=ordered)` — порог отбрасывается.
+- `_call(sender, request, ordered=False, flood_sleep_threshold=None)`:
+  - до отправки: если `CONSTRUCTOR_ID` запроса есть в `self._flood_waited_requests` и до конца
+    больше 3 с — при остатке `<= flood_sleep_threshold` (**параметр `_call`**, по умолчанию
+    `self.flood_sleep_threshold`) спит, иначе `FloodWaitError` без отправки;
+  - цикл `retry_range(self._request_retries)` — `request_retries + 1` попыток (по умолчанию 6);
+    каждая попытка — `sender.send(request)`, то есть реальная посылка;
+  - `ServerError`/`RpcCallFailError`/`RpcMcgetFailError`/`InterdcCallErrorError`/
+    `TimedOutError`/`InterdcCallRichErrorError` → `sleep(2)` и повтор;
+  - `FloodWaitError` и родственные → запись `_flood_waited_requests[...] = time.time() +
+    seconds`; при `seconds <= self.flood_sleep_threshold` (**атрибут клиента**, не параметр)
+    спит и повторяет, иначе пробрасывает;
+  - `UserMigrateError` и т.п. → `_switch_dc` и повтор.
+- `request_retries` — только аргумент конструктора (`self._request_retries`, публичного
+  сеттера нет). `flood_sleep_threshold` — публичное свойство клиента.
+- В апстриме уже есть оба приёма:
+  - `tools/contacts.py::resolve_phone` — `cl.flood_sleep_threshold = 0` временно, под
+    per-client lock `_resolve_phone_call_locks` (пока замок взят, FloodWait других запросов
+    клиента не просыпается);
+  - `tools/media_stream.py::_PartClient._call` — `client._call(SimpleNamespace(send=send),
+    request)`: слот берётся в `send`, то есть на каждую посылку, включая повторы и миграции;
+    FloodWait без посылки (кэш Telethon) → `runtime._CachedFloodWait`. Тест
+    (`tests/test_media_stream.py`, фикстура `download_transport`) гоняет **настоящий** `_call`
+    на офлайн-клиенте `TelegramClient(MemorySession(), 12345, "dummy_hash", request_retries=1)`
+    с подменённым `client._sender.send`.
+
+**Варианты.**
+- *А. Только публичное:* `flood_sleep_threshold = 0` под per-client lock (как contacts).
+  Закрывает сон и повтор после FloodWait, но **не** повторы на `ServerError`/`TimedOut` (до 5
+  лишних посылок без слота) — их публичным API ни запретить, ни посчитать. Кроме того, свой
+  замок рядом с замком contacts возвращает гонку «восстановили чужой 0», ради которой тот замок
+  заводили, — пришлось бы выносить общий замок в `runtime` и править `contacts.py`.
+- *Б. Посылка через `_call` с обёрнутым отправителем* (как `_PartClient`). Покрывает все
+  посылки; общего состояния клиента не меняет — параллельные вызовы не задеты.
+
+**Решение — Б.** Автор просил, чтобы «each underlying transcription request respects the rate
+limit»; А этого не обеспечивает для повторов на серверных ошибках. Приватные части (`_call`,
+`_sender`, `_flood_waited_requests`) апстрим уже использует так же в `_PartClient`, а тест на
+настоящем `_call` поймает их изменение в новой версии Telethon. (Вынесено владельцу как
+подтверждение — см. открытый вопрос в плане.)
+
+Устройство (имена — на усмотрение исполнителя):
+1. Хелпер в `transcription.py`, например `async def _send_transcribe_request(cl, request)`,
+   заменяет оба `await cl(functions.messages.TranscribeAudioRequest(...))`.
+2. Внутри — `async def send(rpc, **kwargs)`: (а) слот `transcribe` по логике
+   `_transcribe_slot_refusal` (нет метки — без слота и без лога; отказ → поднять
+   `TelegramRateLimitedError(label, TRANSCRIBE_FLOODGATE_CATEGORY, wait)`; это исключение `_call`
+   не ловит — повтора не будет); (б) `dispatched = True`; (в) `return await
+   cl._sender.send(rpc, **kwargs)` — `_sender` читать при каждой посылке (на случай
+   `_switch_dc`).
+3. **FloodWait не просыпается.** Внутри `send` `FloodWaitError`/`FloodPremiumWaitError`
+   перехватываются и поднимаются в приватном исключении-обёртке (не из тех, что ловит `_call`),
+   чтобы `_call` не спал и не повторял. Снаружи `_call`: записать
+   `cl._flood_waited_requests[request.CONSTRUCTOR_ID] = time.time() + seconds` — то, что
+   Telethon сделал бы сам (следующие такие запросы процесса отобьются локально), — и поднять
+   исходный `FloodWaitError`. Вызов — `cl._call(<обёртка>, request, flood_sleep_threshold=0)`:
+   параметр действует на проверку кэша до отправки, кэшированный флуд поднимается, а не
+   просыпается; поднятый без посылки (`dispatched` ложно) → `runtime._CachedFloodWait(seconds)`,
+   как в `_PartClient` (гейт не считает его новым ответом сервера).
+   *Почему не спать:* сон до 60 с (`TELEGRAM_FLOOD_SLEEP_THRESHOLD`) внутри вызова с таймаутом
+   55 с — это `GEN-TIMEOUT` вместо внятного «подождите N секунд»; при работающем гейте реальный
+   FloodWait значит, что окно выбрал кто-то другой (другой процесс/клиент той же сессии).
+   *Изменение поведения:* раньше `transcribe_voice` мог проспать флуд ≤ 60 с и вернуть текст,
+   теперь сразу отвечает штатным FloodWait-текстом. Назвать в описании PR.
+4. **Ответы.** `TelegramRateLimitedError` из хелпера → тот же словарь, что сейчас у
+   `_transcribe_slot_refusal` (короткий текст без id и без `str(e)`, `exception` — сам отказ).
+   FloodWait/`_CachedFloodWait` → `{"status": "error", ..., "exception": e}` →
+   `log_and_format_error` (он узнаёт `FLOOD_WAIT_ERRORS`) → штатный FloodWait-ответ и запись во
+   FloodGate. Premium-маппинг первого запроса — без изменений.
+5. **Отдельный слот до `add_event_handler` больше не берётся** — слот берётся при посылке;
+   отказ после установки обработчика безвреден (`finally` снимает). Инвариант «каждый уходящий
+   запрос — ровно один слот, непосредственно перед ним» теперь верен и для повторов Telethon.
+   Максимум слотов на сообщение без сбоев — по-прежнему 2.
+6. **`prefetch_transcripts` останавливается и на флуде** (`runtime.FLOOD_WAIT_ERRORS` в
+   `outcome["exception"]`), не только на отказе гейта: раньше Telethon мог проспать флуд,
+   теперь он возвращается сразу, и цикл без остановки тратил бы `get_me`/`get_input_entity` на
+   заведомые отказы. (И-1 отклонял это, пока флуд спался; теперь поведение меняем мы.)
+7. **Параллельные вызовы не затронуты:** порог клиента и `request_retries` не меняются, замков
+   нет. Единственное общее — запись в `_flood_waited_requests`, ровно та, что Telethon делает
+   сам.
+8. **Не входит:** обобщать `_PartClient` в общий хелпер (рефакторинг чужого кода вне темы);
+   слоты для `get_me`/`get_input_entity`; передача флуда из prefetch во FloodGate (повтор и
+   так отобьётся локально кэшем Telethon).
+
+## Р-10. Тесты — офлайн; повторы — на настоящем `_call` Telethon
+
+- **Р-8** (рядом с тестами prefetch в `tests/test_voice_transcripts.py`/
+  `tests/test_transcription.py`; фейк умеет «итогового обновления нет никогда»):
+  - дедлайн задан, голосовое висит в ожидании → инструмент чтения (`get_history` или
+    `list_messages`) возвращает историю в срок, сообщения `transcript pending`, обработчиков на
+    клиенте нет, кэш пуст, `_INFLIGHT_LOCKS` пуст;
+  - первое голосовое готово, второе обрезано, третье не тронуто (по числу запросов);
+  - срок уже вышел → ни одного запроса, история возвращается;
+  - без дедлайна → прежнее поведение (существующие тесты зелёные без правок);
+  - внешняя отмена не проглатывается: prefetch под внешним `asyncio.timeout`/`cancel()` без
+    своего дедлайна → наружу `CancelledError`/`TimeoutError`, не тихий `return`;
+  - `annotated_handler` ставит дедлайн: инструмент, вызванный через
+    `runtime.mcp._mcp_server.request_handlers[CallToolRequest]` (образец —
+    `tests/test_get_participants.py`), видит остаток ≈ таймаута; при
+    `TELEGRAM_TOOL_TIMEOUT_SECONDS=0` — `None`; после вызова значение сброшено.
+  - Время реальное, но крошечное (0,05–0,3 с, запас запатчен в 0) на событиях, которые никогда
+    не наступают; не `sleep` в фейках ради ожидания.
+- **Р-9** — на настоящем `TelegramClient(MemorySession(), 12345, "dummy_hash",
+  request_retries=N)` с подменённым `client._sender.send` (образец — `download_transport`),
+  гейт с поддельными часами и `jitter_func=lambda *_: 0`, `asyncio.sleep` запатчен (двигает
+  часы и записывает, сколько спали); метка аккаунта задана:
+  - `ServerError`, затем готово → 2 посылки, `used == 2` в категории `transcribe`;
+  - `ServerError`, а слота на повтор нет (гейт заполнен до 8) → 1 посылка, ответ — отказ
+    FloodGate, в кэше пусто;
+  - `FloodWaitError` на 30 с при пороге клиента 60 → сна нет, 1 посылка, ответ — FloodWait;
+    `_flood_waited_requests` записан; следующий вызов сразу → без посылки и без слота,
+    `_CachedFloodWait`;
+  - после вызовов `flood_sleep_threshold` клиента и `_request_retries` прежние;
+  - `transcribe_voice` на флуде отвечает штатным FloodWait-текстом, одна строка лога, без id;
+  - prefetch: флуд на первом голосовом → цикл остановлен, история возвращается.
+- Существующие фейки (`_FakeTelegramClient`, `_TranscribingClient`, клиент в
+  `tests/test_view_video.py`) получают минимальные `_sender`/`_call`, делегирующие в их
+  нынешнюю логику (`_call(sender, request, **kw)` → `await sender.send(request)`); в коде не
+  обходить через `hasattr`.
+
+## Р-11. Чаты исполнителя — ещё три (4, 5, 6), новые коммиты поверх
+
+- Чат 4 — Р-8 + тесты + ревью. Чат 5 — Р-9 + тесты + ревью. Чат 6 — rebase на свежий
+  `upstream/main`, полный прогон один раз, линтеры, `push --force-with-lease`, обновление
+  описания PR и черновик ответа автору (без публикации).
+- Почему так: пункты независимы, каждый тянет свой набор тестов и правку фейков; вместе с
+  ревью они не влезут в один контекст. Финальный чат механический, ревью в нём нет.
+- Порядок 4 → 5: Р-8 не зависит от способа посылки, а тесты Р-9 на prefetch проще писать, когда
+  обрезка по времени уже есть.
+- Коммиты — **новые поверх** `b693b1d`, существующие не переписывать (кроме перебазирования):
+  автору проще перечитать доработку отдельными коммитами. Примеры:
+  `feat(transcription): bound auto prefetch by the tool time budget`,
+  `fix(transcription): meter every Telethon send of transcribeAudio`.
+
+## Р-12. Ревью доработки
+
+- **Код-ревью** — после чатов 4 и 5: исполнитель запускает отдельного агента на Opus; тот
+  вызывает `/code-review xhigh <полный SHA первого коммита чата>^..<полный SHA последнего>
+  --max-findings K`. В промпте агента — **путь worktree**, оба полных SHA и требование работать
+  через `git -C <worktree>` и сначала сверить `git -C <worktree> log --oneline -5` (И-1: в
+  прошлый раз агент ревьюил каталог сессии, а не worktree).
+  K: чат 4 — 4 + 5 = **9** (ContextVar и его сброс, свой срок против внешней отмены,
+  `TimeoutError` под `except Exception`, утечки); чат 5 — 5 + 5 = **10** (приватный `_call`,
+  ветки FloodWait, `_CachedFloodWait`, запись кэша Telethon, фейки). Чат 6 ревью не проводит;
+  если после rebase чинит код — ревью этих правок с K = 6.
+- **Security-ревью не нужно** (как Р-7): нет новых секретов, хранилищ, внешних входов и путей
+  текста; дедлайн — число времени; обёртка отправителя не меняет, что и куда уходит, — только
+  считает посылки и не спит на флуде. Риск приватного API Telethon — это корректность, его
+  ловят тесты на настоящем `_call`.
 
