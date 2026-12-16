@@ -325,7 +325,27 @@ git log --oneline upstream/main..feat/transcribe-floodgate
 
 (заполняет исполнитель)
 
-- **Сделано:**
-- **Отступления от плана:**
-- **Перенесено:**
-- **Ветка / коммиты:**
+### Итог чата 1
+
+- **База:** `upstream/main` = `7800be1` (v3.5.32). Worktree отдельный, ветка
+  `feat/transcribe-floodgate`, не запушена.
+- **Сделано:** категория `transcribe` 9/32 с (константа `TRANSCRIBE_FLOODGATE_CATEGORY` в
+  `runtime.py`, комментарий-источник); слот перед каждым `TranscribeAudioRequest` (первым и
+  каждым повтором опроса) через `_transcribe_slot_refusal()`; нет метки аккаунта — слот не
+  берётся; отказ — `{"status": "error", ..., "exception": TelegramRateLimitedError}`;
+  `prefetch_transcripts` останавливается на первом отказе. Тесты — в `tests/test_transcription.py`
+  и `tests/test_voice_transcripts.py` (в т.ч. ответ `transcribe_voice` и листинг в `auto`).
+  Прогон шести файлов из плана — 270 passed (после правки теста — файл 114 passed); black и
+  flake8 чисто.
+- **Отступления от плана:** нет. Заметка: `try_floodgate_budget_admission` при успехе
+  возвращает `0.0`, а не `None`, поэтому в тестах проверка `not wait`.
+- **Ревью:** см. `01-decisions.md`, И-1.
+- **Передаётся в чат 2:** (1) докстринг `transcribe_voice` в `tools/messages.py` («polls
+  briefly, up to ~20s») и модульный докстринг — поправить; (2) проверить, что новая схема даёт
+  не больше 2 слотов на сообщение; (3) готовые хелперы тестов: фикстура `account_label`,
+  `_FakeTelegramClient` в `tests/test_transcription.py` ещё без `add_event_handler`;
+  (4) тест `test_transcribe_voice_says_how_long_to_wait_when_the_floodgate_paces_it` берёт
+  `account="acc"`, чтобы появилась метка; (5) `/code-review` из агента надо направлять на
+  worktree явно.
+- **Коммиты:** `6e62ca5` feat(transcription): pace native transcription with a floodgate
+  category; `16881ae` test(transcription): check that busy categories do not block transcribe.
