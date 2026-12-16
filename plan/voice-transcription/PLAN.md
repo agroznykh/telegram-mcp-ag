@@ -1,6 +1,6 @@
 # План: расшифровка голосовых под лимитом Telegram
 
-Статус: фаза 01 — ветка в форке, ждёт ок владельца на PR ([`01-upstream-floodgate.md`](01-upstream-floodgate.md), решения — [`01-decisions.md`](01-decisions.md)).
+Статус: фаза 01 — PR открыт: https://github.com/chigwell/telegram-mcp/pull/640, ждёт ревью автора апстрима.
 
 ## Цель
 

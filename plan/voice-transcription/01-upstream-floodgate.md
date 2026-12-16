@@ -329,11 +329,24 @@ Title: `feat(transcription): pace native transcription with FloodGate and wait f
 
 ## Why
 
-Telegram does not publish a rate limit for `messages.transcribeAudio`, but it has one. Measured on a Premium account: 10 requests are accepted per ~31 s per account, and the 11th gets `FLOOD_WAIT_X` with X equal to the rest of the window. Cached and fresh recordings, short and long, count alike. The current polling spends up to 11 requests on one long recording, so a couple of messages exhaust the quota and every following call hits a real FloodWait.
+**What happened.** One call that transcribed 26 voice messages of one chat on a Premium account, with the client re-requesting each message while it was `pending`, ended in `FLOOD_WAIT` of 2582 s (about 43 minutes). It was not the weekly free quota: the account is Premium. So we measured the limit before changing anything.
 
-Telegram also sends `updateTranscribedAudio` with the same `transcription_id` once the text is ready ([messages.transcribeAudio](https://core.telegram.org/method/messages.transcribeAudio), [transcribe API](https://core.telegram.org/api/transcribe)), so polling is not needed. In a run of 28 fresh voice messages (up to 219 s long) in 65 s, 27 updates arrived within 22.4 s and the run hit no FloodWait. One update never arrived, which is why a single fallback request is kept: it returned the finished text at once.
+**How we measured** (Premium account, one log line per request; from the second step on, Telethon with `flood_sleep_threshold=0` so that no flood wait was slept through silently):
 
-9/32 keeps one request and about one second of margin below the measured boundary. The category is declared in `runtime._floodgate()` next to `resolve_guard`, so the vendored `rate_limit_gate.py` is untouched. `transcribe_voice` stays in the `default` tool category: the groq/openai/whisper engines never call this method and must not spend its slots.
+- *Pacing without a flood.* The same 26 messages, one request each, in batches of at most 8 with 30-60 s pauses: 26 requests in about 4 minutes, no FloodWait.
+- *Finding the boundary.* 26 requests back to back: 10 succeeded, the 11th got `FLOOD_WAIT_30`. At ~1.5 requests/s: 10 succeeded, the 11th got `FLOOD_WAIT_24`. Batches of 10 / 10 / 6 with 35 s pauses: all 26 succeeded. In every flood, the request time plus X was the start of the window plus ~31 s. So the limit is a request count, not a rate: at most 10 `messages.transcribeAudio` per ~31 s per account. Already transcribed (cached) messages count the same as fresh ones, and the recording length does not matter.
+- *Fresh recordings.* 10 requests in a row, the 11th got `FLOOD_WAIT_26` (same window). One message polled every 2 s needed 4 requests before it was ready (~7 s). Then 28 different fresh messages (5-219 s long) with a budget of 9 requests per 32 s and no polling, waiting for `updateTranscribedAudio` instead: 28 requests in 65 s, no FloodWait; 27 final updates arrived, one never did, and a single repeated request for that message returned the finished text at once.
+- *Long recordings.* Final text after 42.4 s for a 9:10 recording and 93.0 s for a 9:34 one, with partial `pending=True` updates on the way.
+
+**Why polling hurts.** The current loop sends up to 11 requests for one message that stays `pending`, so a couple of long recordings use up the whole window, and every following request of the account hits a real FloodWait. Telegram also sends `updateTranscribedAudio` with the same `transcription_id` once the text is ready ([messages.transcribeAudio](https://core.telegram.org/method/messages.transcribeAudio), [transcribe API](https://core.telegram.org/api/transcribe)), so polling is not needed at all.
+
+**Why these numbers.**
+
+- *9 per 32 s* keeps one request and about one second of margin below the measured boundary (10 per ~31 s), and it is the budget the 28-message run used without a flood.
+- *30 s wait.* Short messages were ready in 5-7 s, 3-4 minute ones in 18-22 s, and all 27 updates that arrived came within 22.4 s. 30 s covers the usual case with a margin and still leaves room within the 55 s tool timeout for one fallback request. Recordings of 9-12 minutes take 40-95 s: they come back `pending`, and a later call gets the finished text with its first request, because Telegram keeps the transcription.
+- *One fallback request.* An update can be lost (1 of 28 in the run). One repeated request recovers it and keeps the cost at most 2 requests per message.
+
+**Where.** The category is declared in `runtime._floodgate()` next to `resolve_guard`, so the vendored `rate_limit_gate.py` is untouched. `transcribe_voice` stays in the `default` tool category: the groq/openai/whisper engines never call this method and must not spend its slots.
 
 ## Behaviour
 
