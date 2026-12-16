@@ -349,3 +349,25 @@ git log --oneline upstream/main..feat/transcribe-floodgate
   worktree явно.
 - **Коммиты:** `6e62ca5` feat(transcription): pace native transcription with a floodgate
   category; `16881ae` test(transcription): check that busy categories do not block transcribe.
+
+### Итог чата 2
+
+- **Сделано:** `_transcribe_via_telegram` по схеме Р-4: слот, затем временный
+  `events.Raw(types=UpdateTranscribedAudio)` (ставится до запроса, снимается в `finally`),
+  итоговые обновления копятся по `transcription_id`, ожидание до `_UPDATE_WAIT_SECONDS = 30.0`,
+  один запасной запрос; не более 2 слотов на сообщение. `_POLL_*` удалены, докстринги
+  (модульный, функции, инструмент `transcribe_voice`) обновлены. Фейки тестов получили
+  `add_event_handler`/`remove_event_handler` (+ выдача обновления до ответа и по таймеру);
+  старые тесты опроса переписаны, добавлены тесты из плана и по находкам ревью.
+  Шесть файлов плана + `test_view_video.py` — 216 passed (три затронутых файла); black и flake8
+  чисто.
+- **Отступления от плана:** слот берётся до установки обработчика (отказ не тратит
+  `add_event_handler`); `tests/test_view_video.py` — в фикстуру клиента добавлены пустые методы
+  обработчиков.
+- **Ревью:** `01-decisions.md`, И-2.
+- **Коммиты:** `dbed7c0` feat(transcription): wait for updateTranscribedAudio instead of
+  polling; `b693b1d` fix(transcription): keep an update that arrives during the second request.
+- **Передаётся в чат 3:** полный прогон один раз; в «Not covered» описания PR — внутренние
+  повторы Telethon (Р-5), общий бюджет времени prefetch (в `auto` до 30 с на голосовое при
+  потере обновления); ветка не запушена.
+
