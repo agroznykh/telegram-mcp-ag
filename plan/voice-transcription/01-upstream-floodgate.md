@@ -319,11 +319,49 @@ git log --oneline upstream/main..feat/transcribe-floodgate
 
 ## Описание PR
 
-(заполняет исполнитель в чате 3)
+Title: `feat(transcription): pace native transcription with FloodGate and wait for updateTranscribedAudio`
+
+## What
+
+- A new FloodGate category `transcribe` (9 requests per 32 s per account). Every `messages.transcribeAudio` request made by the `telegram` engine takes one slot right before it is sent. No slot means the request is not sent, and the reply is the usual FloodGate one (`Rate limit exceeded (FloodGate) ... waiting N seconds ... Do NOT retry immediately`).
+- The 2-second polling loop (up to 11 requests per message) is replaced by waiting for `updateTranscribedAudio`. A temporary `events.Raw(types=UpdateTranscribedAudio)` handler is installed on the client before the request and removed in `finally`. It collects final updates by `transcription_id`. If the first reply is `pending`, the call waits up to 30 s for the final update. If none arrives, it sends one fallback request. That makes at most 2 requests and 2 slots per message.
+- `prefetch_transcripts` (`TELEGRAM_TRANSCRIBE=auto`) stops after the first refusal by the gate, so reading history goes on and the messages stay `transcript pending`.
+
+## Why
+
+Telegram does not publish a rate limit for `messages.transcribeAudio`, but it has one. Measured on a Premium account: 10 requests are accepted per ~31 s per account, and the 11th gets `FLOOD_WAIT_X` with X equal to the rest of the window. Cached and fresh recordings, short and long, count alike. The current polling spends up to 11 requests on one long recording, so a couple of messages exhaust the quota and every following call hits a real FloodWait.
+
+Telegram also sends `updateTranscribedAudio` with the same `transcription_id` once the text is ready ([messages.transcribeAudio](https://core.telegram.org/method/messages.transcribeAudio), [transcribe API](https://core.telegram.org/api/transcribe)), so polling is not needed. In a run of 28 fresh voice messages (up to 219 s long) in 65 s, 27 updates arrived within 22.4 s and the run hit no FloodWait. One update never arrived, which is why a single fallback request is kept: it returned the finished text at once.
+
+9/32 keeps one request and about one second of margin below the measured boundary. The category is declared in `runtime._floodgate()` next to `resolve_guard`, so the vendored `rate_limit_gate.py` is untouched. `transcribe_voice` stays in the `default` tool category: the groq/openai/whisper engines never call this method and must not spend its slots.
+
+## Behaviour
+
+- Only the `telegram` engine spends `transcribe` slots, and only right before a `TranscribeAudioRequest`, after the Premium check and `get_input_entity`. Other engines spend none.
+- A refusal is returned through the existing error contract (`{"status": "error", "exception": TelegramRateLimitedError}`), so `transcribe_voice` and `view_video` need no changes. Refusals and errors are never cached.
+- No account label (a call outside `with_account`) means no slot and no log line, the same as `_check_resolve_floodgate`. `TELEGRAM_FLOODGATE=0` takes no slots.
+- The update handler ignores updates for other `transcription_id`s, so parallel calls on one client each get their own text. Intermediate updates (`pending=True`, growing text) are never taken as the final text. An update that arrives before the reply to the request, or while the fallback request is in flight, is not lost. The handler is removed on errors, refusals and task cancellation (the tool timeout).
+- Very long recordings (9-12 minutes) take 40-95 s to transcribe. They return `pending`, and a repeated call later gets the finished text with its first request (Telegram keeps the transcription).
+- The `transcribe_voice` docstring no longer says it polls.
+- Responses and logs carry no chat or message ids and no exception text, as before.
+
+## Not covered
+
+- Telethon's own internal retries are not counted. `_call` sleeps and repeats on `FLOOD_WAIT_X` when X is within `flood_sleep_threshold`, and repeats on server errors up to `request_retries` times. The gate sees one call, so one slot. The repeat after a flood wait goes out after the window Telegram named itself, and the 9/32 budget keeps this process from reaching it, so counting each internal send was not worth a custom client wrapper.
+- There is no shared time budget for `prefetch_transcripts`. In `auto` mode it handles up to 5 voice messages one after another, and with a lost update each can wait up to 30 s, which can exceed `TELEGRAM_TOOL_TIMEOUT_SECONDS` (55 s). It was already possible with the old polling (up to ~20 s per message), and the usual case is faster than polling now. A shared budget would be a separate change.
+- An actual `FLOOD_WAIT` from Telegram is not fed back into the gate.
+- `FloodGate` limits for other engines or for `get_me`/`get_input_entity` are unchanged.
+
+## Tests
+
+- New and rewritten cases in `tests/test_transcription.py` and `tests/test_voice_transcripts.py` (offline, fake client that records handlers): the category is registered with 9/32; the 10th request in the window is refused and nothing is sent, and it passes again after the window; categories are independent in both directions; a refusal on the fallback request; `transcribe_voice` answers with the FloodGate text, without ids and with exactly one log line; no label means no slot and no "budget check failed"; `TELEGRAM_FLOODGATE=0`; the groq engine spends no slots; ready on the first reply (1 request); `pending` then the final update (1 request); an update before the reply and during the fallback request; intermediate and foreign updates ignored; a second `pending` with a new id; no update then a ready fallback (2 requests) or `pending` (2 requests, nothing cached); `FloodWaitError` on the fallback; the handler removed after errors, refusals and cancellation; two parallel calls on one client; `auto` prefetch caches text from the update and stops after a refusal.
+- The six transcription/FloodGate/video test files: 287 passed.
+- `black` and `flake8` (`--select=E9,F63,F7,F82,F401,F841`) pass on the changed files.
+- Full suite: 3160 passed, 15 failed. The 15 are all in `tests/test_event_streams.py` and fail the same way on a clean `main` checkout in the same environment, so they are unrelated to this change.
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
 ## Итог реализации
-
-(заполняет исполнитель)
 
 ### Итог чата 1
 
@@ -371,3 +409,13 @@ git log --oneline upstream/main..feat/transcribe-floodgate
   повторы Telethon (Р-5), общий бюджет времени prefetch (в `auto` до 30 с на голосовое при
   потере обновления); ветка не запушена.
 
+### Итог чата 3
+
+- **Rebase:** `upstream/main` не ушёл вперёд (всё ещё `7800be1`, v3.5.32), ветка уже стоит на нём; конфликтов нет.
+- **Полный прогон:** `uv run --locked pytest -q` — 3160 passed, 15 failed за 3 мин 53 с. Все 15 в
+  `tests/test_event_streams.py`, набор тот же, что на чистом `main`; других падений нет, код не правился,
+  ревью не требовалось. Шесть файлов плана: 287 passed. black и flake8 по 6 изменённым файлам чисто.
+- **Пуш:** ветка `feat/transcribe-floodgate` в форке `agroznykh/telegram-mcp`, голова
+  `b693b1df6a1c22a9eb5c5721c46967073dfe1614` (4 коммита поверх `7800be1`, 6 файлов, +736/-59). PR не открыт.
+- **Описание PR:** раздел «Описание PR» выше.
+- **Отступления:** нет.

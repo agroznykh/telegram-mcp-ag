@@ -1,6 +1,6 @@
 # План: расшифровка голосовых под лимитом Telegram
 
-Статус: фаза 01 — план готов ([`01-upstream-floodgate.md`](01-upstream-floodgate.md), решения — [`01-decisions.md`](01-decisions.md)).
+Статус: фаза 01 — ветка в форке, ждёт ок владельца на PR ([`01-upstream-floodgate.md`](01-upstream-floodgate.md), решения — [`01-decisions.md`](01-decisions.md)).
 
 ## Цель
 
@@ -93,4 +93,12 @@
 
 ## Итоги фаз
 
-(заполняются по мере выполнения)
+### Фаза 01 — лимит на расшифровку во FloodGate апстрима
+
+Ветка `feat/transcribe-floodgate` в форке `agroznykh/telegram-mcp`, голова `b693b1d`, 4 коммита
+поверх `upstream/main` = `7800be1` (6 файлов, +736/-59). Категория `transcribe` 9/32 с, слот на
+каждый запрос, ожидание `UpdateTranscribedAudio` (до 30 с) и один запасной запрос вместо опроса,
+остановка prefetch на первом отказе. Полный прогон: 3160 passed, 15 failed — те же 15 в
+`tests/test_event_streams.py`, что и на чистом `main`. black/flake8 чисто. Код-ревью чатов 1–2
+пройдено (`01-decisions.md`, И-1, И-2). Текст PR — в `01-upstream-floodgate.md`. PR не открыт,
+ждёт ок владельца.
