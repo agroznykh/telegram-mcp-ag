@@ -28,6 +28,10 @@
 - В режиме не `read-only`: пересылает со скрытием отправителя и подписей к медиа и
   отложенной отправкой (`forward_message`, `forward_messages`); жалуется на новый
   входящий чат как на спам (`report_spam`).
+- В режиме не `read-only`: правит текст и время отложенного сообщения
+  (`edit_scheduled_message`) и отправляет отложенные сразу
+  (`send_scheduled_messages_now`).
+- Показывает быстрые ответы Telegram Business (`get_quick_replies`).
 - Показывает реакцию, которую поставил сам пользователь (`my_reaction`).
 - Нажимает callback- и game-кнопки (в режиме не `read-only`; в `read-only` нажатие
   недоступно). Кнопки, которые отправили бы текст, телефон или геолокацию, не нажимает
@@ -50,6 +54,14 @@
 - Работает в Claude Code, Claude Desktop (Chat и Cowork), Codex CLI, ChatGPT Desktop (Work).
   В ChatGPT Desktop режим Chat инструменты не получает.
 - Ставится одной командой на macOS, Linux и Windows.
+
+## 0.9.0 — 2026-12-16
+
+- Апстрим `chigwell/telegram-mcp` обновлён с v3.5.20 до v3.5.26.
+- Новые инструменты `edit_scheduled_message` (текст и время отложенного сообщения)
+  и `send_scheduled_messages_now` (отправить отложенные сразу) — не в `read-only`.
+- Новый инструмент `get_quick_replies` — быстрые ответы Telegram Business.
+- `prepare_media_stream` апстрима скрыт: работает только по HTTP, а сервер — по stdio.
 
 ## 0.8.0 — 2026-12-13
 
