@@ -486,3 +486,51 @@ print(json.dumps(result))
     result = _run(script)
     assert result["reached"] == [] and "account" in result["out"]
     assert result["gated"] == []
+
+
+# Upstream tools such as prepare_media_stream pass rate_limit_error so that a
+# deferral is raised, not returned as a result; ours has to honour it the same way.
+def test_rate_limit_error_is_raised_like_upstream():
+    script = (
+        _PREAMBLE
+        + """
+from telegram_mcp_ag import accounts
+
+class NotSent(Exception):
+    pass
+
+def kind(fn, defer, **kwargs):
+    runtime._floodgate_defer = lambda name, label: defer
+    runtime._floodgate_settle = lambda name, label, result: None
+    try:
+        out = asyncio.run(fn(account='Work'))
+    except Exception as exc:
+        return type(exc).__name__
+    return "text" if "Rate limit exceeded" in out else out
+
+async def limited(account=None):
+    raise runtime.TelegramRateLimitedError("work", "send", 5.0)
+
+async def ok(account=None):
+    return "ok"
+
+raising = accounts.with_account(rate_limit_error=NotSent)
+plain = accounts.with_account()
+print(json.dumps({
+    "deferred_raising": kind(raising(ok), (42.0, False)),
+    "deferred_plain": kind(plain(ok), (42.0, False)),
+    "in_flight_raising": kind(raising(limited), None),
+    "in_flight_plain": kind(plain(limited), None),
+    "allowed": kind(raising(ok), None),
+}))
+"""
+    )
+    result = _run(script)
+    assert result == {
+        "deferred_raising": "NotSent",
+        "deferred_plain": "text",
+        # A limit hit mid-call may come after Telegram was reached: not NotSent.
+        "in_flight_raising": "ToolError",
+        "in_flight_plain": "text",
+        "allowed": "ok",
+    }

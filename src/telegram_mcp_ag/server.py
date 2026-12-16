@@ -310,6 +310,8 @@ log_and_format_error = _patch_log_and_format_error()
 #                         with upstream's engine, past the quota check of ours.
 #   prepare_upload        an upload URL for a client on another machine; works only
 #                         with the HTTP transport, and we run over stdio.
+#   prepare_media_stream  a one-use bearer for streaming a video or voice to a local
+#                         importer; works only with the HTTP transport, like prepare_upload.
 _HIDDEN_UPSTREAM_TOOLS = frozenset(
     {
         "transcribe_voice",
@@ -318,6 +320,7 @@ _HIDDEN_UPSTREAM_TOOLS = frozenset(
         "incoming_feed_status",
         "view_video",
         "prepare_upload",
+        "prepare_media_stream",
     }
 )
 

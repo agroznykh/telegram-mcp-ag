@@ -98,7 +98,9 @@ def _account_aware(fn: Callable) -> Callable:
     return fn
 
 
-def with_account(readonly: bool = False, *, returns_chat_data: bool = False):
+def with_account(
+    readonly: bool = False, *, returns_chat_data: bool = False, rate_limit_error=None
+):
     """Drop-in for upstream's ``with_account``, with the flags upstream passes.
 
     The wrapped function must take ``account`` as a keyword (it is how FastMCP
@@ -117,8 +119,15 @@ def with_account(readonly: bool = False, *, returns_chat_data: bool = False):
     - the chat blocklist redaction of write actions (``returns_chat_data``
       tools are reads that require an explicit account, so they are not
       redacted; here they are treated like any other non-``readonly`` tool and
-      never fall back to the default account).
+      never fall back to the default account);
+    - ``rate_limit_error``: a rate-limit answer is raised as this exception
+      when the floodgate stops the call before it starts, and as ``ToolError``
+      when Telegram limits a call already in flight, as upstream does for
+      tools that must not report a deferral as a result.
     """
+
+    # Only the initial gate can guarantee that the tool never started.
+    in_flight_error = _runtime.ToolError if rate_limit_error is not None else None
 
     def decorator(fn: Callable):
         @wraps(fn)
@@ -137,7 +146,8 @@ def with_account(readonly: bool = False, *, returns_chat_data: bool = False):
                         if not suspended:
                             # No call was made: release a breaker trial this check granted.
                             _runtime._floodgate_settle(fn.__name__, label, "")
-                        return _runtime._floodgate_rate_limited_message(fn.__name__, seconds)
+                        message = _runtime._floodgate_rate_limited_message(fn.__name__, seconds)
+                        return _runtime._rate_limit_reply(message, rate_limit_error)
                     kwargs["account"] = label
                     # Connected on first use, one account at a time (connections.py).
                     unavailable = await _connections.ensure_account_ready(label)
@@ -153,7 +163,7 @@ def with_account(readonly: bool = False, *, returns_chat_data: bool = False):
                     return result
                 except _runtime.TelegramRateLimitedError as exc:
                     result = _runtime.log_and_format_error(fn.__name__, exc)
-                    return result
+                    return _runtime._rate_limit_reply(result, in_flight_error)
                 finally:
                     if label is not None:
                         _runtime._floodgate_settle(fn.__name__, label, result)

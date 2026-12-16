@@ -40,6 +40,7 @@ EXPECTED_HIDDEN = {
     "incoming_feed_status",
     "view_video",
     "prepare_upload",
+    "prepare_media_stream",
 }
 
 EXPECTED_READ_ONLY_TOOLS = {
@@ -84,6 +85,7 @@ EXPECTED_READ_ONLY_TOOLS = {
     "get_photo_sheet",
     "get_pinned_messages",
     "get_privacy_settings",
+    "get_quick_replies",
     "get_recent_actions",
     "get_scheduled_messages",
     "get_send_as",
@@ -219,6 +221,14 @@ def test_write_tools_are_absent_in_read_only_mode():
 
 def test_all_mode_exposes_report_spam():
     assert "report_spam" in set(_probe("all")["tools"])
+
+
+def test_scheduled_message_edits_are_write_tools():
+    all_tools = set(_probe("all")["tools"])
+    read_only = set(_probe("read-only")["tools"])
+    for name in ("edit_scheduled_message", "send_scheduled_messages_now"):
+        assert name in all_tools
+        assert name not in read_only
 
 
 def test_upstream_transcription_cannot_be_turned_back_on():
