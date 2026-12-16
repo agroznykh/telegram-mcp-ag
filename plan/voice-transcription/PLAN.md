@@ -1,6 +1,6 @@
 # План: расшифровка голосовых под лимитом Telegram
 
-Статус: фаза 01 — составляется план.
+Статус: фаза 01 — план готов ([`01-upstream-floodgate.md`](01-upstream-floodgate.md), решения — [`01-decisions.md`](01-decisions.md)).
 
 ## Цель
 
