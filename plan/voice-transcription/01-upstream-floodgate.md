@@ -605,3 +605,27 @@ Title: `feat(transcription): pace native transcription with FloodGate and wait f
   `b693b1df6a1c22a9eb5c5721c46967073dfe1614` (4 коммита поверх `7800be1`, 6 файлов, +736/-59). PR не открыт.
 - **Описание PR:** раздел «Описание PR» выше.
 - **Отступления:** нет.
+
+### Итог чата 4
+
+- **Сделано (Р-8):** `runtime.py` — `_TOOL_DEADLINE` (ContextVar, время `loop.time()`) и `tool_time_left()`;
+  `annotated_handler` ставит дедлайн из итогового `timeout` перед `wait_for` и сбрасывает токеном в `finally`
+  (без предела не ставит). `transcription.py` — `_PREFETCH_TOOL_MARGIN_SECONDS = 5.0`;
+  `prefetch_transcripts`: срок = дедлайн − запас, перед каждым голосовым срок вышел → `return`,
+  `transcribe_cached` под `asyncio.timeout_at(срок)`, `TimeoutError` → `return` только если
+  `deadline.expired()` (иначе собственный таймаут движка — обычная ошибка, `continue`), до `except Exception`.
+  `.env.example` и docstring обновлены. Без дедлайна путь прежний.
+- **Тесты (Р-10, блок Р-8):** `tests/test_transcription.py` — 9 новых (обрезка и pending, первое готово/второе
+  обрезано/третье не тронуто, срок уже вышел, запас 5 с, без дедлайна, внешний timeout с дедлайном и без,
+  cancel до своего срока, `TimeoutError` движка, снятие обработчика Telegram на дедлайне);
+  `tests/test_voice_transcripts.py` — `list_messages`/`get_history` возвращают историю с pending при
+  дедлайне, 3 теста MCP-обработчика (остаток ≈ таймаута, при `0` — `None`, сброс после вызова и после
+  `GEN-TIMEOUT`; временный инструмент через `runtime.mcp.add_tool`). Прогон шести файлов плана +
+  `test_get_participants.py`: 336 passed (дважды подряд); black и flake8 чисто.
+- **Коммиты:** `8b1222e9428eb037d363e5eebee6b997770c24ef` feat(transcription): bound auto prefetch by the tool
+  time budget; далее два test-коммита (см. И-3), последний — вершина ветки. Не запушено.
+- **Отступления:** нет. Фейки клиента править не пришлось (для чата 4 `_call` не нужен).
+- **Ревью:** `01-decisions.md`, И-3.
+- **Передаётся в чат 5:** вершина ветки — после трёх коммитов чата 4; тесты с реальным временем (0,5–1 с)
+  чувствительны к нагрузке — в чате 5 для повторов не использовать реальное время; `tool_deadline` и
+  `_hanging_after` в `tests/test_transcription.py` можно переиспользовать.
