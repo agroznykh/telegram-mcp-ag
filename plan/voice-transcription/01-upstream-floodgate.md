@@ -265,7 +265,12 @@
 - [ ] `uv run --locked black --check` и flake8 на изменённых файлах.
 - [ ] `git push -u origin feat/transcribe-floodgate`. **PR не открывать.**
 - [ ] Написать описание PR (английский) в раздел «Описание PR» ниже по образцу #617/#634:
-      `## What`, `## Why`, `## Behaviour`, `## Not covered`, `## Tests`; цифры прогона
+      `## What`, `## Why`, `## Behaviour`, `## Not covered
+
+- An actual `FLOOD_WAIT` from Telegram is not fed back into the `transcribe` category of the gate. Telethon's own flood cache is filled and prefetch stops, but the gate's budget is not reduced.
+- `FloodGate` limits for other engines or for `get_me`/`get_input_entity` are unchanged.
+
+## Tests`; цифры прогона
       («N passed, 15 failed — the 15 are all in `tests/test_event_streams.py` and fail the same
       way on a clean `main`»); black/flake8. Без личных путей, без ссылок на наш проект и
       исследование как на документ — факты измерений пересказать (лимит, окно, 28 свежих за
@@ -499,7 +504,8 @@ Title: `feat(transcription): pace native transcription with FloodGate and wait f
 
 - A new FloodGate category `transcribe` (9 requests per 32 s per account). Every `messages.transcribeAudio` request made by the `telegram` engine takes one slot right before it is sent. No slot means the request is not sent, and the reply is the usual FloodGate one (`Rate limit exceeded (FloodGate) ... waiting N seconds ... Do NOT retry immediately`).
 - The 2-second polling loop (up to 11 requests per message) is replaced by waiting for `updateTranscribedAudio`. A temporary `events.Raw(types=UpdateTranscribedAudio)` handler is installed on the client before the request and removed in `finally`. It collects final updates by `transcription_id`. If the first reply is `pending`, the call waits up to 30 s for the final update. If none arrives, it sends one fallback request. That makes at most 2 requests and 2 slots per message.
-- `prefetch_transcripts` (`TELEGRAM_TRANSCRIBE=auto`) stops after the first refusal by the gate, so reading history goes on and the messages stay `transcript pending`.
+- `prefetch_transcripts` (`TELEGRAM_TRANSCRIBE=auto`) stops after the first refusal by the gate or the first FloodWait, so reading history goes on and the messages stay `transcript pending`.
+- Review follow-up. (1) The tool call's deadline (`TELEGRAM_TOOL_TIMEOUT_SECONDS`) is now kept in a `ContextVar` set by `annotated_handler` (`runtime.tool_time_left()`); `prefetch_transcripts` stops at that deadline minus a 5 s margin for the rest of the tool. (2) Every actual send of `TranscribeAudioRequest` goes through the client's `_call` with our own sender, as `_PartClient` does, so Telethon's internal repeats (server errors, DC migration) take a `transcribe` slot each too.
 
 ## Why
 
@@ -531,6 +537,10 @@ Title: `feat(transcription): pace native transcription with FloodGate and wait f
 - Very long recordings (9-12 minutes) take 40-95 s to transcribe. They return `pending`, and a repeated call later gets the finished text with its first request (Telegram keeps the transcription).
 - The `transcribe_voice` docstring no longer says it polls.
 - Responses and logs carry no chat or message ids and no exception text, as before.
+- Time budget: with a tool timeout, `prefetch_transcripts` starts no recording once the time left minus 5 s is spent and cancels the one in progress at that moment; what is not done stays `transcript pending`, nothing is cached for it, and the update handler and the in-flight lock are released. The history itself is still returned. An outer timeout or cancel is not swallowed. Without a deadline (direct call, `TELEGRAM_TOOL_TIMEOUT_SECONDS <= 0`) nothing changes.
+- Retries: each send by Telethon (the first one, a repeat after a server error or after a DC migration) takes one `transcribe` slot right before it goes out; no slot, no send. `flood_sleep_threshold` and `request_retries` of the client are not changed.
+- FloodWait: `_call` is given `flood_sleep_threshold=0` for this request, so a `FLOOD_WAIT_X` is no longer slept through (`transcribe_voice` used to sleep on a flood of up to 60 s). It comes back as the usual FloodWait reply, the flood is written to Telethon's `_flood_waited_requests` the way Telethon would, and a later call for the same request is answered from that cache without a send or a slot (`runtime._CachedFloodWait`, as in `_PartClient`). A repeat after a server error first checks that cache, so it does not go out in the middle of a flood recorded by a parallel call. Prefetch stops on a flood.
+- Short floods that Telethon used to sleep through silently are now seen by the circuit breaker, like those of `_PartClient`; FloodWait and `_CachedFloodWait` of transcription count towards it as for the other tools.
 
 ## Not covered
 
@@ -542,11 +552,28 @@ Title: `feat(transcription): pace native transcription with FloodGate and wait f
 ## Tests
 
 - New and rewritten cases in `tests/test_transcription.py` and `tests/test_voice_transcripts.py` (offline, fake client that records handlers): the category is registered with 9/32; the 10th request in the window is refused and nothing is sent, and it passes again after the window; categories are independent in both directions; a refusal on the fallback request; `transcribe_voice` answers with the FloodGate text, without ids and with exactly one log line; no label means no slot and no "budget check failed"; `TELEGRAM_FLOODGATE=0`; the groq engine spends no slots; ready on the first reply (1 request); `pending` then the final update (1 request); an update before the reply and during the fallback request; intermediate and foreign updates ignored; a second `pending` with a new id; no update then a ready fallback (2 requests) or `pending` (2 requests, nothing cached); `FloodWaitError` on the fallback; the handler removed after errors, refusals and cancellation; two parallel calls on one client; `auto` prefetch caches text from the update and stops after a refusal.
-- The six transcription/FloodGate/video test files: 287 passed.
+- Review follow-up cases: prefetch stops at the tool deadline and leaves the rest pending; what finished before it is kept and the next one is not touched; nothing starts when the deadline has passed or less than the margin is left; no deadline means no bound; an outer timeout or cancel is not swallowed; an engine's own `TimeoutError` is an ordinary error; the update handler is released at the deadline; `list_messages`/`get_history` still return the history; the MCP handler sets the deadline from the tool timeout, none at `0`, and resets it after the call (also after a timeout). With a real offline `TelegramClient` and its real `_call`: a repeat after `ServerError` is two sends and two slots; no slot for the repeat means one send and the FloodGate reply; no account label means no slots; `FloodWait` of 30 s with a 60 s threshold is not slept, fills Telethon's cache, and the next call is `_CachedFloodWait` without a send or slot; `FLOOD_WAIT_0` is stored as 1 s; the threshold and `request_retries` are untouched; at most 2 slots without failures; a flood recorded between two sends; a repeat after a DC migration. The deadline tests do not use real time (the fake engine moves the event loop clock), so they do not depend on machine speed.
+- The transcription/FloodGate/video test files plus `test_get_participants.py`: 348 passed.
 - `black` and `flake8` (`--select=E9,F63,F7,F82,F401,F841`) pass on the changed files.
-- Full suite: 3160 passed, 15 failed. The 15 are all in `tests/test_event_streams.py` and fail the same way on a clean `main` checkout in the same environment, so they are unrelated to this change.
+- Full suite: 3208 passed on the rebased branch. `tests/test_event_streams.py` (stdio subprocess tests) is flaky in this environment: it failed 2-5 tests per run both on our branch and on a clean `main` checkout, with the same kind of failures, and passed completely in one full run, so it is unrelated to this change. The 15 are all in `tests/test_event_streams.py` and fail the same way on a clean `main` checkout in the same environment, so they are unrelated to this change.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+### Ответ автору (черновик)
+
+Не опубликован: ждёт «ок» владельца. Без «Generated with».
+
+```
+Thanks for the review. Both points are addressed; the branch is rebased on the current main (36a598f).
+
+1. Prefetch bounded by the tool time budget. `annotated_handler` now keeps the call's deadline in a ContextVar (`runtime.tool_time_left()`, reset with the token in `finally`; no deadline when `TELEGRAM_TOOL_TIMEOUT_SECONDS <= 0`). `prefetch_transcripts` stops at that deadline minus a 5 s margin: it starts nothing new, cancels the recording in progress, and leaves the rest as `transcript pending`, so `list_messages`/`get_history` still return the history. The handler and in-flight lock are released, nothing is cached, and an outer timeout or cancel still propagates. Tests: `tests/test_transcription.py` (prefetch cases) and `tests/test_voice_transcripts.py` (history still returned, handler sets and resets the deadline).
+
+2. Telethon retries now respect the rate limit. Every actual send of `TranscribeAudioRequest` goes through the client's `_call` with our own sender (the same approach as `_PartClient`), and takes a `transcribe` slot right before the send; a repeat after a server error or DC migration takes its own slot, and no slot means no send. Tests use a real offline `TelegramClient` and its real `_call`: repeat after `ServerError` = 2 sends and 2 slots, refused repeat = 1 send, repeat after migration, no more than 2 slots without failures.
+
+One behaviour change: `transcribe_voice` no longer sleeps through a FloodWait of up to 60 s. It is returned as the usual FloodWait reply, Telethon's flood cache is filled as Telethon would, and the next call is answered from it without a send or a slot. Short floods that were slept silently are now also seen by the circuit breaker, like those of `_PartClient`. If you would rather not count a cached transcription flood towards the breaker, that is an easy change.
+
+Also made the deadline tests independent of machine speed (the fake engine moves the loop clock instead of relying on a real 1 s deadline). The full suite passes except for `tests/test_event_streams.py`, which is flaky the same way on a clean main.
+```
 
 ## Итог реализации
 
@@ -639,3 +666,22 @@ Title: `feat(transcription): pace native transcription with FloodGate and wait f
 - **Коммиты:** `0ea43576ad9c487a7018be4a8c572d8919df2a39` fix(transcription): meter every Telethon send of transcribeAudio; `5b0e5f1a23063b25568e2bef259eeb5276a8da7a` fix(transcription): stop a Telethon repeat when a flood was cached meanwhile (вершина). Не запушено.
 - **Ревью:** `01-decisions.md`, И-4. Вопрос владельцу: засчитывать ли флуды транскрипции в автомат-выключатель (закрывает инструмент на 300 с после трёх) — оставлено как в Р-9.
 - **Отступления:** нет. **Чату 6:** описание PR — упомянуть изменение «не спит на флуде» и сверку кэша перед повтором; нестабильный тест чата 4.
+
+### Итог чата 6
+
+- **Правка флейка (дополнение A):** причина подтверждена замером — первое обращение к SQLite-кэшу (`_connect`) на этой
+  машине занимает 0,1–2,4 с, реальный дедлайн 1,0 с проходил до вызова движка (`calls == []`); продакшен-код верен.
+  Тесты дедлайна переведены на сдвиг часов цикла из фейкового движка/клиента, внешний timeout — через `reschedule`
+  из движка. 50 прогонов целевого теста — 50 passed; с искусственной задержкой `_connect` 2 с — зелёные. Ревью —
+  И-5 (3 nit, серьёзных нет).
+- **Rebase:** на `upstream/main` = `36a598f` (v3.5.33), конфликтов нет. Новая вершина
+  `e780eb82b6d11145906b8d95e8907d8b3b66111e` (10 коммитов поверх базы; хеши переписаны). Запушено
+  `--force-with-lease` в форк.
+- **Прогон:** полный — 3208 passed, 0 failed (`test_event_streams.py` нестабилен в этой среде: 2–5 падений за
+  прогон и на нашей ветке, и на чистом `upstream/main`, в одном полном прогоне — 0; не наш). Файлы плана +
+  `test_get_participants.py` — 348 passed. black, flake8 по 6 изменённым файлам чисто.
+- **Описание PR:** обновлены What/Behaviour/Not covered/Tests (дедлайн и обрезка prefetch, слот на каждую посылку
+  через `_call`, FloodWait без сна, `_CachedFloodWait`, фраза про breaker — решение владельца оставить как в
+  апстриме); добавлен «Ответ автору (черновик)» (с одной строкой про смягчение для breaker). В GitHub ничего,
+  кроме пуша ветки, не публиковалось.
+
