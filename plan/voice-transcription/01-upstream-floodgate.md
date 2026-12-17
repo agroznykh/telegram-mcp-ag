@@ -544,9 +544,7 @@ Title: `feat(transcription): pace native transcription with FloodGate and wait f
 
 ## Not covered
 
-- Telethon's own internal retries are not counted. `_call` sleeps and repeats on `FLOOD_WAIT_X` when X is within `flood_sleep_threshold`, and repeats on server errors up to `request_retries` times. The gate sees one call, so one slot. The repeat after a flood wait goes out after the window Telegram named itself, and the 9/32 budget keeps this process from reaching it, so counting each internal send was not worth a custom client wrapper.
-- There is no shared time budget for `prefetch_transcripts`. In `auto` mode it handles up to 5 voice messages one after another, and with a lost update each can wait up to 30 s, which can exceed `TELEGRAM_TOOL_TIMEOUT_SECONDS` (55 s). It was already possible with the old polling (up to ~20 s per message), and the usual case is faster than polling now. A shared budget would be a separate change.
-- An actual `FLOOD_WAIT` from Telegram is not fed back into the gate.
+- A `FLOOD_WAIT` hit during `auto` prefetch stops the prefetch, but there is no tool error path there, so it is not reported to the gate or the breaker.
 - `FloodGate` limits for other engines or for `get_me`/`get_input_entity` are unchanged.
 
 ## Tests
@@ -555,7 +553,7 @@ Title: `feat(transcription): pace native transcription with FloodGate and wait f
 - Review follow-up cases: prefetch stops at the tool deadline and leaves the rest pending; what finished before it is kept and the next one is not touched; nothing starts when the deadline has passed or less than the margin is left; no deadline means no bound; an outer timeout or cancel is not swallowed; an engine's own `TimeoutError` is an ordinary error; the update handler is released at the deadline; `list_messages`/`get_history` still return the history; the MCP handler sets the deadline from the tool timeout, none at `0`, and resets it after the call (also after a timeout). With a real offline `TelegramClient` and its real `_call`: a repeat after `ServerError` is two sends and two slots; no slot for the repeat means one send and the FloodGate reply; no account label means no slots; `FloodWait` of 30 s with a 60 s threshold is not slept, fills Telethon's cache, and the next call is `_CachedFloodWait` without a send or slot; `FLOOD_WAIT_0` is stored as 1 s; the threshold and `request_retries` are untouched; at most 2 slots without failures; a flood recorded between two sends; a repeat after a DC migration. The deadline tests do not use real time (the fake engine moves the event loop clock), so they do not depend on machine speed.
 - The transcription/FloodGate/video test files plus `test_get_participants.py`: 348 passed.
 - `black` and `flake8` (`--select=E9,F63,F7,F82,F401,F841`) pass on the changed files.
-- Full suite: 3208 passed on the rebased branch. `tests/test_event_streams.py` (stdio subprocess tests) is flaky in this environment: it failed 2-5 tests per run both on our branch and on a clean `main` checkout, with the same kind of failures, and passed completely in one full run, so it is unrelated to this change. The 15 are all in `tests/test_event_streams.py` and fail the same way on a clean `main` checkout in the same environment, so they are unrelated to this change.
+- Full suite: 3208 passed on the rebased branch. `tests/test_event_streams.py` (stdio subprocess tests) is flaky in this environment: it failed 2-5 tests per run both on our branch and on a clean `main` checkout, with the same kind of failures, and passed completely in one full run, so it is unrelated to this change.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
