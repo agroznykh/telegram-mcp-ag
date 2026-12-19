@@ -1,0 +1,776 @@
+"""transcribe_voice_messages: requests through upstream's sender, rounds, waiting, budget.
+
+No network: a stand-in client answers the requests, the way Telegram would, and
+pushes ``updateTranscribedAudio`` to the handlers the tool installed. The tool
+function is called without its account wrapper (``inspect.unwrap``): what the
+wrapper does is covered in test_account_selection.py.
+
+The first group ("guards") pins what the tool takes from the pinned upstream.
+When one of them fails after bumping the upstream SHA in pyproject.toml, read the
+diff of telegram_mcp/transcription.py and telegram_mcp/runtime.py before changing
+the test (plan/voice-transcription/02-decisions.md, R-2).
+"""
+
+import asyncio
+import inspect
+import json
+import os
+import time
+from types import SimpleNamespace
+
+import pytest
+from telethon import events
+from telethon.crypto import AuthKey
+from telethon.errors.rpcerrorlist import (
+    FloodPremiumWaitError,
+    FloodWaitError,
+    PremiumAccountRequiredError,
+)
+from telethon.sessions import StringSession
+from telethon.tl import functions, types
+
+
+def _dummy_session_string() -> str:
+    session = StringSession()
+    session.set_dc(2, "149.154.167.51", 443)
+    session.auth_key = AuthKey(data=os.urandom(256))
+    return session.save()
+
+
+os.environ.setdefault("TELEGRAM_API_ID", "1")
+os.environ.setdefault("TELEGRAM_API_HASH", "test-hash")
+os.environ.setdefault("TELEGRAM_SESSION_STRING", _dummy_session_string())
+
+from telegram_mcp import runtime  # noqa: E402
+from telegram_mcp import transcription as upstream_transcription  # noqa: E402
+from telegram_mcp.account_labels import canonical_account_label  # noqa: E402
+
+from telegram_mcp_ag import server  # noqa: E402
+
+LABEL = "TESTACC"
+
+
+# ---------------------------------------------------------------------------
+# A client that stands in for Telegram
+# ---------------------------------------------------------------------------
+
+
+def ready(text, *, tid=1, **extra):
+    return SimpleNamespace(
+        text=text, pending=False, transcription_id=tid,
+        trial_remains_num=extra.get("trial_remains_num"),
+        trial_remains_until_date=extra.get("trial_remains_until_date"),
+    )
+
+
+def pending(tid, text=""):
+    return SimpleNamespace(
+        text=text, pending=True, transcription_id=tid,
+        trial_remains_num=None, trial_remains_until_date=None,
+    )
+
+
+def make_message(message_id, duration=10):
+    return SimpleNamespace(
+        id=message_id,
+        sender=SimpleNamespace(first_name="Anna", last_name=None, title=None, id=1),
+        date=None,
+        voice=SimpleNamespace(),
+        video_note=None,
+        audio=None,
+        video=None,
+        media=SimpleNamespace(),
+        document=SimpleNamespace(attributes=[SimpleNamespace(duration=duration)]),
+    )
+
+
+class FakeClient:
+    """``reply(client, msg_id, n)`` -> what Telegram answers to the n-th request for msg_id."""
+
+    def __init__(self, reply, *, premium=True, message_ids=range(1, 40)):
+        self.reply = reply
+        self.premium = premium
+        self.handlers = []
+        self.sent = []  # message ids, one per real send
+        self._flood_waited_requests = {}
+        self._sender = SimpleNamespace(send=self._send)
+        self._messages = {i: make_message(i) for i in message_ids}
+
+    async def _call(self, sender, request, **kwargs):
+        return await sender.send(request)
+
+    async def _send(self, request, **kwargs):
+        assert isinstance(request, functions.messages.TranscribeAudioRequest)
+        msg_id = request.msg_id
+        self.sent.append(msg_id)
+        answer = self.reply(self, msg_id, self.sent.count(msg_id))
+        if inspect.isawaitable(answer):
+            answer = await answer
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    def add_event_handler(self, callback, event):
+        self.handlers.append((callback, event))
+
+    def remove_event_handler(self, callback, event=None):
+        self.handlers = [
+            (cb, ev) for cb, ev in self.handlers
+            if not (cb == callback and isinstance(ev, type(event)))
+        ]
+
+    async def push(self, tid, text, *, is_pending=False):
+        update = SimpleNamespace(transcription_id=tid, text=text, pending=is_pending)
+        for callback, event in list(self.handlers):
+            if isinstance(event, events.Raw):
+                await callback(update)
+
+    def push_later(self, delay, tid, text, *, is_pending=False):
+        async def later():
+            await asyncio.sleep(delay)
+            await self.push(tid, text, is_pending=is_pending)
+
+        return asyncio.ensure_future(later())
+
+    async def get_me(self):
+        return SimpleNamespace(premium=self.premium)
+
+    async def get_input_entity(self, entity):
+        return entity
+
+    async def get_messages(self, entity, ids=None):
+        return self._messages.get(ids)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_state(monkeypatch):
+    server._ACCOUNT_STATE.clear()
+    # The wait for a text that never comes is 30 s in life.
+    monkeypatch.setattr(server, "TRANSCRIPT_UPDATE_WAIT_SECONDS", 0.05)
+    yield
+    server._ACCOUNT_STATE.clear()
+
+
+def run_tool(monkeypatch, client, message_ids, *, label=LABEL, before=None, **kwargs):
+    """Call the tool once; returns (answer dict, client)."""
+    monkeypatch.setattr(server, "get_client", lambda account=None: client)
+
+    async def connected(cl):
+        return None
+
+    async def entity(chat_id, cl):
+        return "chat"
+
+    monkeypatch.setattr(server, "ensure_connected", connected)
+    monkeypatch.setattr(server, "resolve_entity", entity)
+    core = inspect.unwrap(server.transcribe_voice_messages)
+
+    async def main():
+        token = runtime._CURRENT_ACCOUNT.set(label)
+        try:
+            if before is not None:
+                before()
+            raw = await core(chat_id=1, message_ids=list(message_ids), **kwargs)
+            flood_seen = runtime._FLOOD_SEEN.get()
+        finally:
+            runtime._CURRENT_ACCOUNT.reset(token)
+        return raw, flood_seen
+
+    raw, flood_seen = asyncio.run(main())
+    try:
+        answer = json.loads(raw)
+    except ValueError:  # an error text, not an answer
+        answer = {"_raw": raw}
+    answer["_flood_seen"] = flood_seen
+    return answer
+
+
+def by_id(answer):
+    return {m["message_id"]: m for m in answer["messages"]}
+
+
+# ---------------------------------------------------------------------------
+# Guards: what the tool relies on in upstream
+# ---------------------------------------------------------------------------
+
+
+def test_guard_sender_is_a_coroutine_taking_client_and_request():
+    sender = upstream_transcription._send_transcribe_request
+    assert inspect.iscoroutinefunction(sender)
+    assert list(inspect.signature(sender).parameters) == ["cl", "request"]
+    assert server._send_transcribe_request is sender
+
+
+def test_guard_runtime_names_we_use_exist():
+    for name in (
+        "tool_time_left", "FLOOD_WAIT_ERRORS", "TRANSCRIBE_FLOODGATE_CATEGORY",
+        "try_floodgate_budget_admission", "TelegramRateLimitedError", "_CURRENT_ACCOUNT",
+        "_FLOOD_SEEN", "_TOOL_DEADLINE",
+    ):
+        assert hasattr(runtime, name), name
+    assert runtime.TRANSCRIBE_FLOODGATE_CATEGORY == "transcribe"
+    # FloodPremiumWaitError is no FloodWaitError: the set has to name it.
+    assert FloodPremiumWaitError in runtime.FLOOD_WAIT_ERRORS
+    assert not issubclass(FloodPremiumWaitError, FloodWaitError)
+    assert runtime.tool_time_left() is None  # no deadline outside a tool call
+
+
+def _fill_transcribe_slots(label):
+    """Take every slot of the label's transcribe budget; returns the refusal (seconds)."""
+    for _ in range(100):
+        wait = runtime.try_floodgate_budget_admission(label, "transcribe")
+        if wait:
+            return wait
+    raise AssertionError("the transcribe budget never ran out")
+
+
+def _guard_request():
+    return functions.messages.TranscribeAudioRequest(peer="chat", msg_id=5)
+
+
+def test_guard_full_budget_is_refused_without_sending():
+    client = FakeClient(lambda c, m, n: ready("x"))
+
+    async def main():
+        token = runtime._CURRENT_ACCOUNT.set(LABEL)
+        try:
+            _fill_transcribe_slots(LABEL)
+            with pytest.raises(runtime.TelegramRateLimitedError) as caught:
+                await upstream_transcription._send_transcribe_request(client, _guard_request())
+            return caught.value.retry_after_sec
+        finally:
+            runtime._CURRENT_ACCOUNT.reset(token)
+
+    assert asyncio.run(main()) > 0
+    assert client.sent == []
+
+
+def test_guard_flood_wait_is_raised_at_once_and_remembered():
+    client = FakeClient(lambda c, m, n: FloodWaitError(None, 40))
+    request = _guard_request()
+
+    async def main():
+        started = time.monotonic()
+        with pytest.raises(FloodWaitError) as caught:
+            await upstream_transcription._send_transcribe_request(client, request)
+        return caught.value.seconds, time.monotonic() - started
+
+    seconds, took = asyncio.run(main())
+    assert seconds == 40 and took < 5  # not slept through
+    assert request.CONSTRUCTOR_ID in client._flood_waited_requests
+    assert client.sent == [5]
+
+
+def test_guard_no_account_label_takes_no_slot():
+    client = FakeClient(lambda c, m, n: ready("x"))
+
+    async def main():
+        _fill_transcribe_slots("OTHER")
+        return await upstream_transcription._send_transcribe_request(client, _guard_request())
+
+    assert asyncio.run(main()).text == "x"
+    assert client.sent == [5]
+
+
+# ---------------------------------------------------------------------------
+# Plain runs
+# ---------------------------------------------------------------------------
+
+
+def test_everything_ready_at_once_is_one_request_per_message(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready(f"text {m}", tid=m))
+    answer = run_tool(monkeypatch, client, [1, 2, 3])
+
+    assert client.sent == [1, 2, 3]
+    assert answer["complete"] is True
+    assert answer["processed_message_ids"] == [1, 2, 3]
+    assert answer["remaining_message_ids"] == []
+    assert answer["next_call"] is None
+    assert [m["text"] for m in answer["messages"]] == ["text 1", "text 2", "text 3"]
+    assert all(m["pending"] is False for m in answer["messages"])
+    assert "stopped_reason" not in answer and "user_message" not in answer
+    assert client.handlers == []
+
+
+def test_requests_for_a_long_batch_are_sent_in_rounds(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("t", tid=m))
+    # no account label, no floodgate slots: this test is about the rounds
+    answer = run_tool(monkeypatch, client, list(range(1, 14)), label=None, max_chunk_messages=6)
+    assert answer["chunk_count"] == 3
+    assert client.sent == list(range(1, 14))
+    assert answer["complete"] is True
+
+
+def test_old_retry_arguments_are_accepted_and_not_passed_on(monkeypatch):
+    client = FakeClient(lambda c, m, n: pending(m) if n == 1 else pending(m + 100))
+    answer = run_tool(monkeypatch, client, [1], retry_count=4, retry_delay=2.0)
+    assert answer["complete"] is False
+    assert "retry_count" not in answer["next_call"]
+    assert "retry_delay" not in answer["next_call"]
+    assert answer["next_call"]["message_ids"] == [1]
+
+
+# ---------------------------------------------------------------------------
+# pending and the update that carries the final text
+# ---------------------------------------------------------------------------
+
+
+def test_text_pushed_before_the_reply_is_used(monkeypatch):
+    async def reply(client, msg_id, n):
+        await client.push(100, "final text")
+        return pending(100, "part")
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1])
+    assert client.sent == [1]
+    item = answer["messages"][0]
+    assert item["text"] == "final text" and item["pending"] is False
+    assert "partial_text" not in item
+    assert answer["complete"] is True
+
+
+def test_text_pushed_after_the_reply_is_used(monkeypatch):
+    def reply(client, msg_id, n):
+        client.push_later(0.01, 100, "final text")
+        return pending(100, "part")
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1])
+    assert client.sent == [1]
+    assert answer["messages"][0]["text"] == "final text"
+    assert client.handlers == []
+
+
+def test_text_pushed_while_the_repeated_request_is_in_flight_is_used(monkeypatch):
+    async def reply(client, msg_id, n):
+        if n == 1:
+            return pending(100, "part")
+        await client.push(100, "final text")
+        return pending(101, "part")
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1])
+    assert client.sent == [1, 1]
+    assert answer["messages"][0]["text"] == "final text"
+    assert answer["complete"] is True
+
+
+def test_text_for_the_second_request_id_is_used_too(monkeypatch):
+    async def reply(client, msg_id, n):
+        if n == 1:
+            return pending(100, "part")
+        await client.push(101, "final text")
+        return pending(101, "part")
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1])
+    assert answer["messages"][0]["text"] == "final text"
+
+
+def test_text_pushed_while_the_repeated_request_fails_is_used(monkeypatch):
+    async def reply(client, msg_id, n):
+        if n == 1:
+            return pending(100, "part")
+        await client.push(100, "final text")
+        return FloodWaitError(None, 30)
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1])
+    assert answer["messages"][0]["text"] == "final text"
+    assert answer["complete"] is True
+
+
+def test_no_update_means_exactly_one_repeated_request(monkeypatch):
+    client = FakeClient(lambda c, m, n: pending(100 + n, f"part {n}"))
+    answer = run_tool(monkeypatch, client, [1])
+
+    assert client.sent == [1, 1]
+    item = answer["messages"][0]
+    assert item["pending"] is True
+    assert item["text"] == ""
+    assert item["partial_text"] == "part 2"
+    assert "Неполный" in item["note"]
+    assert answer["complete"] is False
+    assert answer["processed_message_ids"] == []
+    assert answer["remaining_message_ids"] == [1]
+    assert answer["next_call"]["message_ids"] == [1]
+    assert answer["user_message"]
+
+
+def test_the_repeated_request_can_bring_the_text(monkeypatch):
+    client = FakeClient(lambda c, m, n: pending(100, "part") if n == 1 else ready("final text", tid=101))
+    answer = run_tool(monkeypatch, client, [1])
+    assert client.sent == [1, 1]
+    assert answer["messages"][0]["text"] == "final text"
+    assert answer["complete"] is True
+
+
+def test_an_intermediate_update_is_not_taken_for_the_result(monkeypatch):
+    async def reply(client, msg_id, n):
+        if n == 1:
+            await client.push(100, "growing prefix of the text", is_pending=True)
+        return pending(100, "short")
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1])
+    item = answer["messages"][0]
+    assert item["text"] == ""
+    assert item["pending"] is True
+    assert item["partial_text"] == "growing prefix of the text"
+    assert answer["remaining_message_ids"] == [1]
+
+
+def test_a_pending_text_in_the_reply_is_never_the_text(monkeypatch):
+    # The reply of a long recording carries the first words with pending=True.
+    client = FakeClient(lambda c, m, n: pending(100 + n, "the first 47 words"))
+    answer = run_tool(monkeypatch, client, [1])
+    assert answer["messages"][0]["text"] == ""
+    assert answer["messages"][0]["partial_text"] == "the first 47 words"
+
+
+def test_one_pending_does_not_hold_back_the_others(monkeypatch):
+    def reply(c, m, n):
+        if m == 2:
+            return pending(200 + n, "part")
+        return ready(f"text {m}", tid=m)
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1, 2, 3])
+    items = by_id(answer)
+    assert items[1]["text"] == "text 1" and items[3]["text"] == "text 3"
+    assert items[2]["pending"] is True
+    assert answer["processed_message_ids"] == [1, 3]
+    assert answer["remaining_message_ids"] == [2]
+
+
+# ---------------------------------------------------------------------------
+# FloodWait
+# ---------------------------------------------------------------------------
+
+
+def _flood_on_third(error):
+    def reply(c, m, n):
+        return error if m == 3 else ready(f"text {m}", tid=m)
+
+    return FakeClient(reply)
+
+
+@pytest.mark.parametrize("error_class", [FloodWaitError, FloodPremiumWaitError])
+def test_flood_wait_on_the_third_of_six_keeps_the_first_two(monkeypatch, error_class):
+    client = _flood_on_third(error_class(None, 40))
+    answer = run_tool(monkeypatch, client, [1, 2, 3, 4, 5, 6])
+
+    items = by_id(answer)
+    assert items[1]["text"] == "text 1" and items[2]["text"] == "text 2"
+    assert answer["processed_message_ids"] == [1, 2]
+    assert answer["remaining_message_ids"] == [3, 4, 5, 6]
+    assert answer["stopped_reason"] == "flood_wait"
+    assert answer["retry_after"] == 40
+    assert answer["complete"] is False
+    assert answer["next_call"]["message_ids"] == [3, 4, 5, 6]
+    assert "40" in answer["user_message"]
+    # the flooded request was the last one sent
+    assert client.sent == [1, 2, 3]
+    # handed to the floodgate like any upstream tool does
+    assert answer["_flood_seen"] is True
+    assert client.handlers == []
+
+
+def test_a_flood_cached_by_a_parallel_call_stops_without_a_request(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x"))
+    request = functions.messages.TranscribeAudioRequest(peer="chat", msg_id=1)
+    client._flood_waited_requests[request.CONSTRUCTOR_ID] = time.time() + 40
+    answer = run_tool(monkeypatch, client, [1, 2])
+
+    assert client.sent == []
+    assert answer["stopped_reason"] == "flood_wait"
+    assert 38 <= answer["retry_after"] <= 40
+    assert answer["remaining_message_ids"] == [1, 2]
+    assert answer["_flood_seen"] is True
+
+
+def test_flood_wait_is_recorded_in_the_floodgate_state(monkeypatch):
+    # A wait above the transient limit (60 s) opens the breaker for the tool at once.
+    client = _flood_on_third(FloodWaitError(None, 300))
+    answer = run_tool(monkeypatch, client, [1, 2, 3], before=runtime._floodgate)
+    _, breaker = runtime._floodgate()
+    assert answer["stopped_reason"] == "flood_wait"
+    assert answer["retry_after"] == 300
+    cooldown = breaker.cooldown_remaining("transcribe_voice_messages", canonical_account_label(LABEL))
+    assert cooldown and cooldown > 0, "the breaker did not learn about the flood"
+
+
+def test_flood_wait_still_waits_for_texts_already_on_the_way(monkeypatch):
+    def reply(client, msg_id, n):
+        if msg_id == 1:
+            client.push_later(0.02, 100, "final text")
+            return pending(100)
+        return FloodWaitError(None, 30)
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1, 2])
+    assert by_id(answer)[1]["text"] == "final text"
+    assert answer["remaining_message_ids"] == [2]
+    assert client.sent == [1, 2]  # no repeated request after the flood
+
+
+def test_flood_wait_on_the_repeated_request_keeps_the_pending(monkeypatch):
+    client = FakeClient(lambda c, m, n: pending(100, "part") if n == 1 else FloodWaitError(None, 30))
+    answer = run_tool(monkeypatch, client, [1])
+    assert answer["stopped_reason"] == "flood_wait"
+    assert answer["messages"][0]["pending"] is True
+    assert answer["remaining_message_ids"] == [1]
+
+
+# ---------------------------------------------------------------------------
+# No floodgate slot
+# ---------------------------------------------------------------------------
+
+
+def test_no_slot_and_no_time_to_wait_returns_what_is_left(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x"))
+    before = lambda: _fill_transcribe_slots(LABEL)  # noqa: E731
+    answer = run_tool(monkeypatch, client, [1, 2], before=before, max_runtime_seconds=10, request_timeout=5)
+
+    assert client.sent == []
+    assert answer["stopped_reason"] == "rate_limit"
+    assert answer["retry_after"] > 10
+    assert answer["remaining_message_ids"] == [1, 2]
+    assert answer["next_call"]["message_ids"] == [1, 2]
+    assert answer["user_message"]
+    # a local refusal is no flood: nothing is handed to the floodgate
+    assert answer["_flood_seen"] is False
+
+
+def test_no_slot_but_time_to_wait_waits_and_sends(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready(f"text {m}", tid=m))
+    pauses = []
+
+    async def pause(seconds):
+        pauses.append(seconds)
+        runtime._floodgate()[0].reset()  # the window moved on
+
+    monkeypatch.setattr(server, "_pause", pause)
+    before = lambda: _fill_transcribe_slots(LABEL)  # noqa: E731
+    answer = run_tool(monkeypatch, client, [1, 2], before=before)
+
+    assert len(pauses) == 1 and 0 < pauses[0] <= 40
+    assert client.sent == [1, 2]
+    assert answer["complete"] is True
+    assert "stopped_reason" not in answer
+
+
+def test_slots_taken_per_send_hold_a_batch_of_ten_to_nine_requests(monkeypatch):
+    # The budget is 9 per 32 s: the tenth request has to wait, whatever the call does.
+    client = FakeClient(lambda c, m, n: ready("x", tid=m))
+    waits = []
+
+    async def pause(seconds):
+        waits.append(seconds)
+        runtime._floodgate()[0].reset()
+
+    monkeypatch.setattr(server, "_pause", pause)
+    answer = run_tool(monkeypatch, client, list(range(1, 11)), max_chunk_messages=10)
+    assert answer["complete"] is True
+    assert len(waits) == 1
+    assert client.sent == list(range(1, 11))
+
+
+# ---------------------------------------------------------------------------
+# Time budget
+# ---------------------------------------------------------------------------
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+
+def test_deadline_of_the_tool_call_ends_the_call_with_the_rest_in_next_call(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(server, "_now", lambda: clock.now)
+
+    def reply(client, msg_id, n):
+        clock.now += 4  # every request takes 4 s
+        return ready(f"text {msg_id}", tid=msg_id)
+
+    client = FakeClient(reply)
+
+    def before():
+        # 17 s left for the call: 12 s after the 5 s margin
+        runtime._TOOL_DEADLINE.set(asyncio.get_running_loop().time() + 17)
+
+    answer = run_tool(monkeypatch, client, [1, 2, 3, 4, 5], before=before, request_timeout=5)
+
+    assert client.sent == [1, 2]
+    assert answer["stopped_reason"] == "time_budget"
+    assert "retry_after" not in answer
+    assert answer["remaining_message_ids"] == [3, 4, 5]
+    assert answer["next_call"]["message_ids"] == [3, 4, 5]
+    assert answer["complete"] is False
+    assert client.handlers == []
+
+
+def test_without_a_tool_deadline_only_max_runtime_seconds_counts(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(server, "_now", lambda: clock.now)
+
+    def reply(client, msg_id, n):
+        clock.now += 4
+        return ready("x", tid=msg_id)
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1, 2, 3, 4, 5, 6], max_runtime_seconds=10, request_timeout=5)
+    # 10 s: after two 4-second requests there are 2 s left, under the 5 s patience
+    assert client.sent == [1, 2]
+    assert answer["stopped_reason"] == "time_budget"
+
+
+def test_the_wait_for_texts_stops_at_the_end_of_the_budget(monkeypatch):
+    loop_clock = {"skew": 0.0}
+
+    def clock():
+        return asyncio.get_running_loop().time() + loop_clock["skew"]
+
+    monkeypatch.setattr(server, "_now", clock)
+    monkeypatch.setattr(server, "TRANSCRIPT_UPDATE_WAIT_SECONDS", 30.0)
+
+    def reply(client, msg_id, n):
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.02, lambda: loop_clock.update(skew=20.0))  # time passes while waiting
+        client.push_later(0.05, 999, "somebody else's", is_pending=True)  # wakes the wait up
+        return pending(100 + msg_id, "part")
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1], max_runtime_seconds=10, request_timeout=5)
+    # the call ends 10 s after its start: no time left to ask again
+    assert client.sent == [1]
+    assert answer["stopped_reason"] == "time_budget"
+    assert answer["messages"][0]["pending"] is True
+    assert answer["remaining_message_ids"] == [1]
+
+
+# ---------------------------------------------------------------------------
+# Cancellation and the handler
+# ---------------------------------------------------------------------------
+
+
+def test_cancelled_call_takes_its_handler_off(monkeypatch):
+    client = FakeClient(lambda c, m, n: pending(100, "part"))
+    monkeypatch.setattr(server, "TRANSCRIPT_UPDATE_WAIT_SECONDS", 30.0)
+    monkeypatch.setattr(server, "get_client", lambda account=None: client)
+
+    async def connected(cl):
+        return None
+
+    async def entity(chat_id, cl):
+        return "chat"
+
+    monkeypatch.setattr(server, "ensure_connected", connected)
+    monkeypatch.setattr(server, "resolve_entity", entity)
+    core = inspect.unwrap(server.transcribe_voice_messages)
+
+    async def main():
+        task = asyncio.ensure_future(core(chat_id=1, message_ids=[1]))
+        for _ in range(200):
+            if client.sent and client.handlers:
+                break
+            await asyncio.sleep(0.01)
+        assert len(client.handlers) == 1  # installed, waiting for the text
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    assert client.handlers == []
+
+
+def test_the_handler_is_installed_before_the_first_request(monkeypatch):
+    seen = []
+
+    def reply(client, msg_id, n):
+        seen.append(len(client.handlers))
+        return ready("x")
+
+    run_tool(monkeypatch, FakeClient(reply), [1])
+    assert seen == [1]
+
+
+def test_the_handler_is_taken_off_when_the_call_fails(monkeypatch):
+    client = FakeClient(lambda c, m, n: RuntimeError("boom"))
+    run_tool(monkeypatch, client, [1])
+    assert client.handlers == []
+
+
+# ---------------------------------------------------------------------------
+# Quota of a free account
+# ---------------------------------------------------------------------------
+
+
+def test_free_quota_ends_on_the_second_message(monkeypatch):
+    def reply(client, msg_id, n):
+        if msg_id == 2:
+            return PremiumAccountRequiredError(None)
+        return ready(f"text {msg_id}", tid=msg_id, trial_remains_num=2, trial_remains_until_date=1_900_000_000)
+
+    client = FakeClient(reply, premium=False)
+    answer = run_tool(monkeypatch, client, [1, 2, 3, 4])
+
+    items = by_id(answer)
+    assert items[1]["text"] == "text 1"
+    for message_id in (2, 3, 4):
+        assert "quota" in items[message_id]["error"]
+    assert client.sent == [1, 2]
+    assert server._account_state(client)["trial_remains_num"] == 0
+    assert answer["complete"] is True
+
+
+def test_known_remaining_quota_skips_the_excess_before_any_request(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+    server._account_state(client)["trial_remains_num"] = 1
+    answer = run_tool(monkeypatch, client, [1, 2, 3])
+    assert client.sent == [1]
+    items = by_id(answer)
+    assert items[1]["text"] == "x"
+    assert "quota" in items[2]["error"] and "quota" in items[3]["error"]
+
+
+def test_the_answer_of_each_request_updates_the_known_quota(monkeypatch):
+    client = FakeClient(
+        lambda c, m, n: ready("x", tid=m, trial_remains_num=3 - m, trial_remains_until_date=1_900_000_000),
+        premium=False,
+    )
+    answer = run_tool(monkeypatch, client, [1, 2])
+    assert server._account_state(client)["trial_remains_num"] == 1
+    assert by_id(answer)[2]["trial_remains_num"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Words
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "seconds, text",
+    [(1, "около 1 секунду"), (2, "около 2 секунды"), (5, "около 5 секунд"), (21, "около 21 секунду"),
+     (40, "около 40 секунд"), (90, "около 90 секунд"), (91, "около 2 минуты"), (300, "около 5 минут"),
+     (3601, "около 61 минуту")],
+)
+def test_wait_phrase(seconds, text):
+    assert server._wait_phrase(seconds) == text
+
+
+@pytest.mark.parametrize("reason, wait", [("flood_wait", 40), ("rate_limit", 25), ("time_budget", None), (None, None)])
+def test_incomplete_message_has_no_technical_words(reason, wait):
+    message = server._incomplete_user_message(9, 26, reason, wait)
+    assert message.startswith("Расшифровано 9 из 26.")
+    for word in ("FloodWait", "flood", "API", "квота запросов", "RPC"):
+        assert word.lower() not in message.lower()
+
+
+def test_every_transcription_request_goes_through_the_upstream_sender():
+    source = inspect.getsource(server)
+    # The request is built in one place and handed to _send_transcribe_request there;
+    # a plain `cl(TranscribeAudioRequest(...))` anywhere would skip the floodgate slot.
+    assert source.count("functions.messages.TranscribeAudioRequest(") == 1
+    assert "_send_transcribe_request(self.cl, request)" in source

@@ -296,23 +296,23 @@
 
 ### Чат 2 — ядро: отправитель апстрима, раунды, ожидание, бюджет, слоты, FloodWait, `pending`
 
-- [ ] Импорт `from telegram_mcp.transcription import _send_transcribe_request` (после импорта
+- [x] Импорт `from telegram_mcp.transcription import _send_transcribe_request` (после импорта
       `runtime`, рядом с остальными импортами апстрима в `server.py`) с комментарием: почему
       приватное имя и где сторожа (Р-2).
-- [ ] Сторожа (Р-2, п. 1–2) — в `tests/test_upstream_surface.py` или отдельном файле с той же
+- [x] Сторожа (Р-2, п. 1–2) — в `tests/test_upstream_surface.py` или отдельном файле с той же
       пометкой «упал после обновления SHA — читать diff `telegram_mcp/transcription.py`».
-- [ ] Вместо `_transcribe_one_message` — раунды по Р-4: обработчик на вызов, отправка порции,
+- [x] Вместо `_transcribe_one_message` — раунды по Р-4: обработчик на вызов, отправка порции,
       совместное ожидание до 30 с (константа модуля), один запасной запрос, проверка итогов по
       обоим `transcription_id`.
-- [ ] Бюджет времени по Р-5 (`_runtime.tool_time_left()`, запас 5 с — константа модуля);
+- [x] Бюджет времени по Р-5 (`_runtime.tool_time_left()`, запас 5 с — константа модуля);
       `retry_count`/`retry_delay` приняты и не используются, из `next_call` убраны, docstring
       поправлен.
-- [ ] Нет слота — Р-6; FloodWait — Р-7 (включая вызов `log_and_format_error` для записи флуда).
-- [ ] `pending` — Р-8: `text: ""`, `partial_text` + `note`, id в `remaining_message_ids` и
+- [x] Нет слота — Р-6; FloodWait — Р-7 (включая вызов `log_and_format_error` для записи флуда).
+- [x] `pending` — Р-8: `text: ""`, `partial_text` + `note`, id в `remaining_message_ids` и
       `next_call`.
-- [ ] Поля ответа `stopped_reason`, `retry_after` (Р-12); `user_message` — заготовкой, тексты
+- [x] Поля ответа `stopped_reason`, `retry_after` (Р-12); `user_message` — заготовкой, тексты
       доводит чат 3 (можно сразу финальные, если укладывается).
-- [ ] Тесты на поддельном клиенте (без сети), минимум:
+- [x] Тесты на поддельном клиенте (без сети), минимум:
       1) все сообщения готовы сразу → 1 посылка на сообщение, `complete: true`;
       2) `pending` → итоговое обновление приходит до ответа на запрос / после / во время запасного
          запроса → текст из обновления, посылок ≤ 2;
@@ -502,6 +502,43 @@ grep -n "5c044a1\|eb98c004" pyproject.toml                         # тольк�
   файловых инструментов) — чтобы документы не расходились с `FILE_TOOLS`; остальное в `TECHNICAL.md`
   — чат 4. Код-ревью (Р-16) не запускалось по заданию оркестратора — его делает отдельный агент.
 - **Коммиты:** см. `git log feat/transcription-floodgate`.
+
+### Итог чата 2
+
+- **Сделано.** `transcribe_voice_messages` переписан на `_TranscriptionRun` (`server.py`): каждый запрос —
+  через `telegram_mcp.transcription._send_transcribe_request` (слот на посылку; прямых
+  `TranscribeAudioRequest` мимо него нет, это проверяет тест); обработчик `UpdateTranscribedAudio` — один
+  на вызов, ставится до первой посылки, снимается в `finally` (в том числе при отмене); раунд = порция
+  `_chunk_message_entries`: отправка, общее ожидание итогов до 30 с, один запасной запрос, проверка итогов
+  по обоим `transcription_id`; бюджет — `min(старт + max_runtime_seconds, старт + tool_time_left() − 5 с)`;
+  нет слота — сон внутри вызова, если укладывается, иначе `stopped_reason: "rate_limit"` и `retry_after`;
+  FloodWait (в том числе `FloodPremiumWaitError` и `_CachedFloodWait`) — стоп отправки, готовое
+  сохраняется, флуд передан во FloodGate через `log_and_format_error`; `pending` — `text: ""`,
+  `partial_text`, `note`, id в остатке и `next_call`. `retry_count`/`retry_delay` приняты и не
+  используются; `next_call` их не содержит. Поля `stopped_reason`, `retry_after`, `user_message` — у
+  неполного ответа. Опроса больше нет, `_transcribe_one_message` удалён.
+- **Тесты:** `tests/test_transcribe_rounds.py` — 50 тестов на двойнике клиента (сторожа Р-2; пункты 1–10
+  плана и сверх них: второй `transcription_id`, флуд на запасном запросе при пришедшем тексте, флуд
+  от параллельного вызова, ожидание уже отправленного после флуда, потолок бюджета при ожидании текстов,
+  обработчик ставится до запроса). Проверено мутациями (тест падает без правки): текст `pending` как итог,
+  снятие обработчика, передача флуда во FloodGate, `tool_time_left`, запасной запрос. Полный прогон
+  `.venv/bin/python -m pytest` — **638 passed, 2 skipped, 0 failed** (8 мин 28 с).
+- **Отступления:** Р-20 в `02-decisions.md` (12 пунктов). Главные: пир через `get_input_entity` (иначе
+  `_call` получил бы «сырой» чат); после любой остановки нет и запасных запросов; квота, исчерпанная
+  посреди пачки, больше не оставляет хвост в `remaining_message_ids`; `retry_after` считается от
+  момента ответа; убрано поле `attempt`.
+- **Код-ревью (Р-16) не запускалось** по заданию оркестратора — его делает отдельный агент (находки →
+  И-2 в `02-decisions.md`).
+- **Чату 3.** `RPCError` на сообщении ловить в `_TranscriptionRun.run_round` вокруг `self._send` (и в
+  `_ask_again`): сейчас всё, кроме квоты и таймаута, вылетает из инструмента и теряет готовое; ошибки
+  сессии (`connections.session_error_kind`) не ловить. Отсечка длинных записей бесплатного аккаунта — в
+  разборе записей (до `_chunk_message_entries`), `truncated` и предел — в `_clean_transcript` (единственное
+  место `sanitize_user_content` для текстов). Тексты `user_message` уже финальные, формулировки — в
+  `_incomplete_user_message`/`_wait_phrase`. `check_transcription_access` не тронут.
+- **Чату 4.** Скилл: `partial_text`/`note`, `complete: false` → `next_call`, `retry_after` не раньше срока;
+  п. 5 про ручной повтор `pending` убрать. `TECHNICAL.md`: описание раундов и бюджета. Живая проверка:
+  смотреть время вызова при `pending` (ленивое подключение: если обновления не приходят — каждый
+  `pending` ждёт полные 30 с и идёт на запасной запрос).
 
 - **Сделано:**
 - **Отступления от плана:**
