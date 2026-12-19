@@ -828,3 +828,36 @@ print(json.dumps({"requests": requests}))
 """
     )
     assert _run(script)["requests"] == []
+
+
+def test_login_in_the_chat_still_gets_the_folder_handler_while_a_read_is_running():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + _HANGING
+        + """
+async def main():
+    client = runtime.clients["work"]
+    first = asyncio.ensure_future(connections.load_folders("work", client))
+    await asyncio.sleep(0.1)
+    running = connections._folder_tasks["work"]
+    # The read is already running: install must not start a second one, but it
+    # still owes the handler of folder updates.
+    second = asyncio.ensure_future(connections.load_folders("work", client, install=True))
+    third = asyncio.ensure_future(connections.load_folders("work", client, install=True))
+    await asyncio.sleep(0.1)
+    same_task = connections._folder_tasks["work"] is running
+    out = {"handlers": len(handlers(client)), "same_task": same_task}
+    gate.set()
+    await asyncio.gather(first, second, third)
+    out["requests"] = len(requests)
+    return out
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {
+        "handlers": 1,
+        "same_task": True,
+        "requests": 1,
+    }

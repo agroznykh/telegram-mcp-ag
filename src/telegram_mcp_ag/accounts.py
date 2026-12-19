@@ -18,6 +18,7 @@ from typing import Callable, Iterable, Optional
 
 from telegram_mcp import runtime as _runtime
 from telegram_mcp.account_labels import canonical_account_label
+from telegram_mcp.floodgate.flood_breaker import _HALF_OPEN, _OPEN
 
 from telegram_mcp_ag import config as _config
 from telegram_mcp_ag import connections as _connections
@@ -98,6 +99,29 @@ def _account_aware(fn: Callable) -> Callable:
     return fn
 
 
+def _release_breaker_trial(tool_name: str, label: str) -> None:
+    """Give back a breaker trial granted to a call that never reached Telegram.
+
+    ``_floodgate_settle`` would count the call as a success and close an OPEN
+    breaker without any evidence, so the trial is put back instead: the pair
+    returns to OPEN with its (already elapsed) cooldown and the next call gets
+    the trial. Nothing happens when this call holds no trial. Private names of
+    upstream's breaker: pinned by SHA, covered by tests. Never raises.
+    """
+    try:
+        if not _runtime._get_floodgate_enabled():
+            return
+        _, breaker = _runtime._floodgate()
+        key = (tool_name, label)
+        if key not in breaker._probe_in_flight:
+            return
+        breaker._probe_in_flight.discard(key)
+        if breaker._states.get(key) == _HALF_OPEN:
+            breaker._states[key] = _OPEN
+    except Exception:
+        pass
+
+
 def with_account(
     readonly: bool = False, *, returns_chat_data: bool = False, rate_limit_error=None
 ):
@@ -150,9 +174,18 @@ def with_account(
                         return _runtime._rate_limit_reply(message, rate_limit_error)
                     kwargs["account"] = label
                     # Connected on first use, one account at a time (connections.py).
-                    unavailable = await _connections.ensure_account_ready(label)
-                    if unavailable is not None:
-                        return unavailable
+                    # The check above may have granted the one trial of a breaker: until
+                    # the call really starts, leaving (cancelled, account unavailable)
+                    # must give it back, or the tool answers "retry in 2 s" forever.
+                    started = False
+                    try:
+                        unavailable = await _connections.ensure_account_ready(label)
+                        if unavailable is not None:
+                            return unavailable
+                        started = True
+                    finally:
+                        if not started:
+                            _release_breaker_trial(fn.__name__, label)
                 token = current_account.set(label)
                 gate_token = _runtime._CURRENT_ACCOUNT.set(label)
                 result = None

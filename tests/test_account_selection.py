@@ -534,3 +534,115 @@ print(json.dumps({
         "in_flight_plain": "text",
         "allowed": "ok",
     }
+
+
+# The check may grant the breaker's single trial; a call that leaves before it
+# reaches Telegram (cancelled while the account connects, account unavailable)
+# has to give it back, or the tool answers "retry in 2 s" until a restart.
+_TRIAL = """
+from telegram_mcp_ag import accounts, connections
+
+KEY = ("probe", "work")
+
+def open_breaker_with_elapsed_cooldown():
+    gate, breaker = runtime._floodgate()
+    breaker.record_flood("probe", "work", retry_after_sec=100000)
+    breaker._open_until[KEY] = -1.0   # the cooldown is over: the next check grants the trial
+    return breaker
+
+def state(breaker):
+    return {"state": breaker._states.get(KEY), "in_flight": KEY in breaker._probe_in_flight}
+
+def next_check_grants(breaker):
+    try:
+        breaker.check("probe", "work")
+    except Exception as exc:
+        return type(exc).__name__
+    return "granted"
+
+@accounts.with_account(readonly=True)
+async def probe(account=None):
+    return "ok"
+"""
+
+
+def test_trial_is_given_back_when_the_call_is_cancelled_while_the_account_connects():
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    breaker = open_breaker_with_elapsed_cooldown()
+    waiting = asyncio.Event()
+    async def slow(label):
+        await waiting.wait()
+    connections.ensure_account_ready = slow
+    task = asyncio.ensure_future(probe(account="work"))
+    await asyncio.sleep(0.1)
+    during = state(breaker)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    after = state(breaker)
+    return {"during": during, "after": after, "next": next_check_grants(breaker)}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["during"] == {"state": "half_open", "in_flight": True}
+    # Not closed: nothing reached Telegram, so nothing proves it works again.
+    assert result["after"] == {"state": "open", "in_flight": False}
+    assert result["next"] == "granted"
+
+
+def test_trial_is_given_back_when_the_account_is_unavailable():
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    breaker = open_breaker_with_elapsed_cooldown()
+    async def lost(label):
+        return "Account is not available"
+    connections.ensure_account_ready = lost
+    out = await probe(account="work")
+    return {"out": out, "after": state(breaker), "next": next_check_grants(breaker)}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["out"] == "Account is not available"
+    assert result["after"] == {"state": "open", "in_flight": False}
+    assert result["next"] == "granted"
+
+
+def test_trial_that_reached_telegram_is_still_settled_by_the_call_and_a_closed_breaker_is_untouched():
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    breaker = open_breaker_with_elapsed_cooldown()
+    out = await probe(account="work")
+    done = state(breaker)
+    # A breaker that is closed holds no trial: leaving early must not touch it.
+    async def lost(label):
+        return "Account is not available"
+    connections.ensure_account_ready = lost
+    breaker.reset()
+    breaker.record_flood("probe", "work")
+    before = dict(breaker._fails)
+    await probe(account="work")
+    return {"out": out, "done": done, "fails_kept": breaker._fails == before}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["out"] == "ok"
+    assert result["done"] == {"state": "closed", "in_flight": False}
+    assert result["fails_kept"] is True

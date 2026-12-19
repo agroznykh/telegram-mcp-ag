@@ -26,6 +26,7 @@ from typing import Optional
 
 from telegram_mcp import folder_allowlist as _folders
 from telegram_mcp import runtime as _runtime
+from telethon import events as _events
 from telethon.errors.rpcerrorlist import (
     AuthKeyDuplicatedError,
     AuthKeyInvalidError,
@@ -388,6 +389,17 @@ def _start_folders(label: str, client, install: bool) -> Optional["asyncio.Task[
     """The background read of the account's folders: the running one, or a new one."""
     task = _folder_tasks.get(label)
     if task is not None and not task.done():
+        if install and client not in _folder_handlers:
+            # A read is already running (no second one), but the handler of folder
+            # updates is still owed: what upstream's ``install`` would have attached.
+            _folder_handlers.add(client)
+
+            async def on_folder_update(update) -> None:
+                await _folders.refresh(label, client)
+
+            client.add_event_handler(
+                on_folder_update, _events.Raw(types=_folders._FOLDER_UPDATES)
+            )
         return task
     if install and client not in _folder_handlers:
         _folder_handlers.add(client)
