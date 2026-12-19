@@ -19,6 +19,7 @@ imported lazily: it must not be imported before ``server.py`` has put our
 import asyncio
 import sys
 import time
+import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Optional
@@ -308,57 +309,37 @@ async def _release(label: str, client) -> None:
         pass
 
 
-# Accounts whose folders of TELEGRAM_ALLOWED_FOLDERS are not loaded: the read failed
-# (flood wait, RPC error, network). Upstream keeps such an account closed (no chat
-# through a folder) and never retries by itself, so the retry is ours.
+# How long a call waits for the background read of folders before going on. The read
+# is not cut off; until it ends the chats of the folders stay closed (fail closed).
+# Short on purpose: a normal read is one request (well under a second), and a read
+# held by a FloodWait must not hold the call (see Р-18).
+FOLDERS_WAIT_SECONDS = 5.0
+
+# Accounts whose folders of TELEGRAM_ALLOWED_FOLDERS are not (yet) loaded: the read is
+# running, or it failed (flood wait, RPC error, network), or it was superseded by a
+# newer one. Upstream keeps such an account closed (no chat through a folder) and
+# never retries by itself, so the retry is ours.
 _folders_pending: set[str] = set()
 # Clients that already got upstream's handler of folder updates from `install`.
-_folder_handlers: set[int] = set()
-# Set by the watcher below while one account's read runs: [it failed].
+# Weak: the entry goes with the client (upstream does the same for its phone locks).
+_folder_handlers: "weakref.WeakSet[object]" = weakref.WeakSet()
+# The one background read per account. Strong references: the loop holds tasks weakly.
+_folder_tasks: dict[str, "asyncio.Task[None]"] = {}
+# Set by the watcher below while one read runs: [upstream logged it as unreadable].
 _folder_read: ContextVar[Optional[list]] = ContextVar("folder_read", default=None)
-# Per client: how many reads run now and the flood_sleep_threshold to put back.
-_flood_holds: dict[int, list] = {}
-
-
-def _hold_flood_sleep(client) -> None:
-    """Make a FloodWait during the folder read raise at once instead of sleeping.
-
-    Telethon sleeps through a wait up to ``flood_sleep_threshold`` inside the
-    call; the connecting task would then hang on it. Raised, it reaches upstream's
-    own handler (fail closed) and the retry in :func:`ensure_account_ready` picks it up.
-    """
-    hold = _flood_holds.get(id(client))
-    if hold is not None:
-        hold[0] += 1
-        return
-    try:
-        old = client.flood_sleep_threshold
-        client.flood_sleep_threshold = 0
-    except Exception:
-        return
-    _flood_holds[id(client)] = [1, old]
-
-
-def _release_flood_sleep(client) -> None:
-    hold = _flood_holds.get(id(client))
-    if hold is None:
-        return
-    hold[0] -= 1
-    if hold[0] <= 0:
-        del _flood_holds[id(client)]
-        try:
-            client.flood_sleep_threshold = hold[1]
-        except Exception:
-            pass
 
 
 def _watch_folder_reads() -> None:
-    """Wrap upstream's read of folders (once) to learn whether it succeeded.
+    """Wrap upstream's read of folders (once) to learn whether it really succeeded.
 
     ``refresh`` swallows every failure and an empty set is also a valid result, so
-    the only sign of a failed read is upstream's ``_log_unreadable`` call. The
-    wrapper marks it per account and holds the flood-sleep threshold at 0 for the
-    read. Private upstream names: pinned by SHA, covered by tests.
+    the only sign of a failed read is upstream's ``_log_unreadable`` call. And
+    ``_load_members`` returns silently, without storing anything, when a newer read
+    was started meanwhile (its generation moved on). The wrapper therefore marks the
+    account pending *before* the read and clears it only if the read was not logged
+    as unreadable and was still the current generation when it ended. A cancelled
+    read leaves the mark, so the retry picks it up. Private upstream names: pinned
+    by SHA, covered by tests.
     """
     if getattr(_folders._load_members, "_ag_watched", False):
         return
@@ -374,15 +355,14 @@ def _watch_folder_reads() -> None:
     async def load_members(label, client) -> None:
         box = [False]
         token = _folder_read.set(box)
-        _hold_flood_sleep(client)
+        _folders_pending.add(label)
+        # The original takes the next generation before its first await.
+        mine = _folders._generations.get(label, 0) + 1
         try:
             await original_load(label, client)
         finally:
-            _release_flood_sleep(client)
             _folder_read.reset(token)
-        if box[0]:
-            _folders_pending.add(label)
-        else:
+        if not box[0] and _folders._generations.get(label) == mine:
             _folders_pending.discard(label)
 
     load_members._ag_watched = True  # type: ignore[attr-defined]
@@ -393,8 +373,41 @@ def _watch_folder_reads() -> None:
 _watch_folder_reads()
 
 
+def _folder_task_done(label: str, task: "asyncio.Task[None]") -> None:
+    if _folder_tasks.get(label) is task:
+        del _folder_tasks[label]
+    if task.cancelled():
+        return
+    error = task.exception()  # also marks it retrieved
+    if error is not None:
+        _folders_pending.add(label)
+        print(f"Folders of '{label}' not loaded: {type(error).__name__}", file=sys.stderr)
+
+
+def _start_folders(label: str, client, install: bool) -> Optional["asyncio.Task[None]"]:
+    """The background read of the account's folders: the running one, or a new one."""
+    task = _folder_tasks.get(label)
+    if task is not None and not task.done():
+        return task
+    if install and client not in _folder_handlers:
+        _folder_handlers.add(client)
+        coro = _folders.install(label, client)
+    else:
+        coro = _folders.refresh(label, client)
+    task = asyncio.ensure_future(coro)
+    _folder_tasks[label] = task
+    task.add_done_callback(lambda done, label=label: _folder_task_done(label, done))
+    return task
+
+
+async def _wait_folders(task: "asyncio.Task[None]") -> None:
+    # ``wait`` neither raises the task's outcome nor cancels it on timeout or when
+    # the caller is cancelled: the read goes on in the background.
+    await asyncio.wait({task}, timeout=FOLDERS_WAIT_SECONDS)
+
+
 async def load_folders(label: str, client, *, install: bool = False) -> None:
-    """Read the folders of TELEGRAM_ALLOWED_FOLDERS for a just connected account.
+    """Start reading the folders of TELEGRAM_ALLOWED_FOLDERS for a just connected account.
 
     Upstream's ``_main`` reads them at start, when nothing is connected here, so
     that read fails and leaves the account with no allowed chat (fail closed).
@@ -402,26 +415,21 @@ async def load_folders(label: str, client, *, install: bool = False) -> None:
     updates already (it needs no connection), so only the read is repeated.
     After a login in the chat the server never ran ``_main``: there nothing is
     attached, so ``install=True`` attaches it (once per client) and reads.
-    A failed read is logged by upstream, keeps the account closed and is retried
-    by :func:`retry_folders`; it never fails the connection.
+    The read runs as a background task, one per account; the caller waits for it
+    at most :data:`FOLDERS_WAIT_SECONDS`. Until it ends the folder chats stay
+    closed. A failed read is retried by :func:`retry_folders`; it never fails the
+    connection.
     """
     if not _folders.is_configured():
         return
-    try:
-        if install and id(client) not in _folder_handlers:
-            _folder_handlers.add(id(client))
-            await _folders.install(label, client)
-        else:
-            await _folders.refresh(label, client)
-    except Exception as exc:
-        _folders_pending.add(label)
-        print(f"Folders of '{label}' not loaded: {type(exc).__name__}", file=sys.stderr)
+    await _wait_folders(_start_folders(label, client, install))
 
 
 async def retry_folders(label: str) -> None:
-    """Read the folders again if the last read failed, without a storm of requests.
+    """Start the read again if the last one failed, without a storm of requests.
 
-    Skipped while a read is in flight and until upstream's own earliest time of
+    Skipped while a read is in flight (no waiting on it either: a read held by a
+    FloodWait must not slow every call) and until upstream's own earliest time of
     the next read (a FloodWait seconds, at least a second apart).
     """
     if label not in _folders_pending or not _folders.is_configured():
@@ -429,9 +437,11 @@ async def retry_folders(label: str) -> None:
     client = _runtime.clients.get(label)
     if client is None or _folders._refreshing.get(label):
         return
+    if label in _folder_tasks:
+        return
     if time.monotonic() < _folders._refresh_not_before.get(label, 0.0):
         return
-    await load_folders(label, client)
+    await _wait_folders(_start_folders(label, client, False))
 
 
 async def _connect(label: str, client) -> None:

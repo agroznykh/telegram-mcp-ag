@@ -269,3 +269,41 @@ def test_blank_session_lock_counts_as_unset():
 
 def test_session_lock_can_be_set_back_to_exclusive():
     assert _probe("read-only", TELEGRAM_SESSION_LOCK="exclusive")["lock"] == "exclusive"
+
+
+_FOLDER_NAMES_PROBE = """
+import json
+from telegram_mcp_ag import server, connections
+from telegram_mcp import folder_allowlist as folders
+names = ["_load_members", "_log_unreadable", "_generations", "_refreshing",
+         "_refresh_not_before", "refresh", "install", "is_configured", "allowed_chat_ids"]
+print(json.dumps({
+    "missing": [n for n in names if not hasattr(folders, n)],
+    "wrapped": getattr(folders._load_members, "_ag_watched", False),
+    "log": folders._log_unreadable.__name__,
+}))
+"""
+
+
+def test_folder_allowlist_names_we_wrap_exist_and_the_wrapper_is_installed():
+    # connections.py wraps upstream's private folder read and reads its state; a new
+    # pin that renames any of this must fail here, not silently at a user's chats.
+    env = {
+        **os.environ,
+        "TELEGRAM_API_ID": "1",
+        "TELEGRAM_API_HASH": "test-hash",
+        "TELEGRAM_SESSION_STRING": _dummy_session_string(),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", _FOLDER_NAMES_PROBE],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {
+        "missing": [],
+        "wrapped": True,
+        "log": "log_unreadable",
+    }
