@@ -21,7 +21,9 @@ from types import SimpleNamespace
 import pytest
 from telethon import events
 from telethon.crypto import AuthKey
+from telethon.errors import BadRequestError
 from telethon.errors.rpcerrorlist import (
+    AuthKeyUnregisteredError,
     FloodPremiumWaitError,
     FloodWaitError,
     PremiumAccountRequiredError,
@@ -139,6 +141,9 @@ class FakeClient:
         return entity
 
     async def get_messages(self, entity, ids=None):
+        self.get_messages_calls = getattr(self, "get_messages_calls", 0) + 1
+        if isinstance(ids, list):
+            return [self._messages.get(i) for i in ids]
         return self._messages.get(ids)
 
 
@@ -183,6 +188,18 @@ def run_tool(monkeypatch, client, message_ids, *, label=LABEL, before=None, **kw
         answer = {"_raw": raw}
     answer["_flood_seen"] = flood_seen
     return answer
+
+
+def stub_error_formatter(monkeypatch):
+    """The call's own error handler would mark the (in life, real) session lost: record instead."""
+    seen = []
+
+    def formatter(name, error, **kwargs):
+        seen.append(error)
+        return "RELOGIN"
+
+    monkeypatch.setattr(server, "log_and_format_error", formatter)
+    return seen
 
 
 def by_id(answer):
@@ -719,7 +736,8 @@ def test_the_handler_is_installed_before_the_first_request(monkeypatch):
 
 
 def test_the_handler_is_taken_off_when_the_call_fails(monkeypatch):
-    client = FakeClient(lambda c, m, n: RuntimeError("boom"))
+    client = FakeClient(lambda c, m, n: AuthKeyUnregisteredError(None))
+    stub_error_formatter(monkeypatch)
     run_tool(monkeypatch, client, [1])
     assert client.handlers == []
 
@@ -825,3 +843,272 @@ def test_every_transcription_request_goes_through_the_upstream_sender():
     # a plain `cl(TranscribeAudioRequest(...))` anywhere would skip the floodgate slot.
     assert source.count("functions.messages.TranscribeAudioRequest(") == 1
     assert "_send_transcribe_request(self.cl, request)" in source
+
+
+# ---------------------------------------------------------------------------
+# Chat 3: Telegram's refusals on one recording, long recordings, long texts
+# ---------------------------------------------------------------------------
+
+FORBIDDEN_WORDS = ("floodwait", "flood", "api", "rpc", "квота запросов", "traceback")
+
+
+def rpc_error(code):
+    return BadRequestError(None, code, 400)
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        ("MSG_VOICE_TOO_LONG", "слишком длинная"),
+        ("TRANSCRIPTION_FAILED", "не смог расшифровать"),
+        ("MSG_VOICE_MISSING", "нет записи"),
+    ],
+)
+def test_a_refusal_of_one_recording_is_an_item_and_the_rest_is_transcribed(monkeypatch, code, expected):
+    def reply(client, msg_id, n):
+        return rpc_error(code) if msg_id == 2 else ready(f"text {msg_id}", tid=msg_id)
+
+    answer = run_tool(monkeypatch, FakeClient(reply), [1, 2, 3])
+    items = by_id(answer)
+    assert expected in items[2]["error"]
+    assert items[1]["text"] == "text 1" and items[3]["text"] == "text 3"
+    assert answer["complete"] is True and answer["processed_message_ids"] == [1, 2, 3]
+    for word in FORBIDDEN_WORDS:
+        assert word not in items[2]["error"].lower()
+
+
+def test_the_advice_follows_whether_download_media_is_on(monkeypatch):
+    def reply(client, msg_id, n):
+        return rpc_error("MSG_VOICE_TOO_LONG")
+
+    monkeypatch.setenv("TELEGRAM_EXPOSED_TOOLS", "read-only")
+    off = by_id(run_tool(monkeypatch, FakeClient(reply), [1]))[1]["error"]
+    assert "read-only+download_media" in off and "config.env" in off
+
+    monkeypatch.setenv("TELEGRAM_EXPOSED_TOOLS", "read-only+download_media")
+    on = by_id(run_tool(monkeypatch, FakeClient(reply), [1]))[1]["error"]
+    assert "download_media" in on and "config.env" not in on
+
+
+def test_any_other_refusal_names_only_the_code(monkeypatch):
+    error = rpc_error("SOMETHING_NEW_42")
+    answer = run_tool(monkeypatch, FakeClient(lambda c, m, n: error if m == 1 else ready("ok", tid=m)), [1, 2])
+    text = by_id(answer)[1]["error"]
+    assert "SOMETHING_NEW_42" in text
+    assert "400" not in text and "caused by" not in text
+    assert by_id(answer)[2]["text"] == "ok"
+
+
+def test_a_broken_connection_on_one_recording_keeps_the_ready_ones(monkeypatch):
+    def reply(client, msg_id, n):
+        return ConnectionError("secret detail") if msg_id == 2 else ready(f"text {msg_id}", tid=msg_id)
+
+    answer = run_tool(monkeypatch, FakeClient(reply), [1, 2, 3])
+    items = by_id(answer)
+    assert "ConnectionError" in items[2]["error"] and "secret detail" not in items[2]["error"]
+    assert items[1]["text"] == "text 1" and items[3]["text"] == "text 3"
+
+
+def test_a_premium_refusal_of_any_kind_is_the_quota(monkeypatch):
+    error = BadRequestError(None, "PREMIUM_ACCOUNT_REQUIRED", 403)
+    client = FakeClient(lambda c, m, n: error if m == 2 else ready("x", tid=m), premium=False)
+    answer = run_tool(monkeypatch, client, [1, 2, 3])
+    assert "quota" in by_id(answer)[2]["error"] and "quota" in by_id(answer)[3]["error"]
+    assert client.sent == [1, 2]
+
+
+def test_a_refusal_on_the_repeated_request_is_that_recordings_error(monkeypatch):
+    def reply(client, msg_id, n):
+        if msg_id == 2:
+            return ready("text 2", tid=2)
+        if n == 1:
+            return pending(11)
+        return rpc_error("TRANSCRIPTION_FAILED")
+
+    answer = run_tool(monkeypatch, FakeClient(reply), [1, 2])
+    items = by_id(answer)
+    assert "не смог расшифровать" in items[1]["error"]
+    assert items[2]["text"] == "text 2"
+    assert answer["complete"] is True
+
+
+def test_a_broken_connection_on_the_repeated_request_leaves_it_pending(monkeypatch):
+    def reply(client, msg_id, n):
+        return pending(11) if n == 1 else ConnectionError("x")
+
+    answer = run_tool(monkeypatch, FakeClient(reply), [1])
+    assert by_id(answer)[1]["pending"] is True
+    assert answer["remaining_message_ids"] == [1]
+
+
+@pytest.mark.parametrize("on_repeat", [False, True])
+def test_a_dead_session_is_not_swallowed(monkeypatch, on_repeat):
+    seen = stub_error_formatter(monkeypatch)
+
+    def reply(client, msg_id, n):
+        if on_repeat:
+            return pending(11) if n == 1 else AuthKeyUnregisteredError(None)
+        return AuthKeyUnregisteredError(None) if msg_id == 2 else ready("x", tid=msg_id)
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, [1] if on_repeat else [1, 2])
+    assert answer["_raw"] == "RELOGIN"
+    assert len(seen) == 1 and isinstance(seen[0], AuthKeyUnregisteredError)
+    assert client.handlers == []
+
+
+def _free(client, limit=300):
+    state = server._account_state(client)
+    state["weekly_quota"] = 3
+    state["max_trial_duration_seconds"] = limit
+    return state
+
+
+def long_message(client, message_id, duration):
+    client._messages[message_id] = make_message(message_id, duration=duration)
+
+
+def test_a_recording_longer_than_the_free_limit_is_cut_before_the_request(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+    state = _free(client)
+    long_message(client, 2, 400)
+    answer = run_tool(monkeypatch, client, [1, 2, 3])
+    items = by_id(answer)
+    assert client.sent == [1, 3]
+    assert "5 минут" in items[2]["error"] and "Premium" in items[2]["error"]
+    assert items[1]["text"] == "x" and items[3]["text"] == "x"
+    assert answer["complete"] is True
+    assert state["trial_remains_num"] is None  # the quota was not touched
+
+
+def test_a_long_recording_does_not_take_a_place_in_the_known_quota(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+    state = _free(client)
+    state["trial_remains_num"] = 1
+    long_message(client, 1, 999)
+    answer = run_tool(monkeypatch, client, [1, 2])
+    assert client.sent == [2]
+    assert "5 минут" in by_id(answer)[1]["error"] and by_id(answer)[2]["text"] == "x"
+
+
+def test_a_premium_account_sends_a_long_recording(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=True)
+    _free(client)
+    long_message(client, 1, 900)
+    answer = run_tool(monkeypatch, client, [1])
+    assert client.sent == [1] and by_id(answer)[1]["text"] == "x"
+
+
+def test_without_a_known_duration_nothing_is_cut(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+    _free(client)
+    client._messages[1].document = SimpleNamespace(attributes=[])
+    run_tool(monkeypatch, client, [1])
+    assert client.sent == [1]
+
+
+def test_without_a_known_limit_nothing_is_cut(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+    state = _free(client)
+    state["max_trial_duration_seconds"] = None
+    long_message(client, 1, 9999)
+
+    async def no_limit(cl):
+        return None, None
+
+    monkeypatch.setattr(server, "_get_trial_limits", no_limit)
+    run_tool(monkeypatch, client, [1])
+    assert client.sent == [1]
+
+
+def test_a_failed_read_of_the_limit_does_not_refuse_the_recording(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+
+    async def broken(cl):
+        raise ConnectionError("down")
+
+    monkeypatch.setattr(server, "_get_trial_limits", broken)
+    run_tool(monkeypatch, client, [1])
+    assert client.sent == [1]
+
+
+def test_duration_phrase():
+    assert server._duration_phrase(300) == "5 минут"
+    assert server._duration_phrase(60) == "1 минута"
+    assert server._duration_phrase(120) == "2 минуты"
+    assert server._duration_phrase(100) == "100 секунд"
+    assert server._duration_phrase(21) == "21 секунда"
+
+
+def test_a_long_text_comes_whole_and_is_not_truncated(monkeypatch):
+    text = "слово " * 5000
+    answer = run_tool(monkeypatch, FakeClient(lambda c, m, n: ready(text, tid=m)), [1])
+    item = by_id(answer)[1]
+    assert item["text"] == text.strip() and item["truncated"] is False
+
+
+def test_a_text_over_the_limit_is_cut_and_marked(monkeypatch):
+    monkeypatch.setattr(server, "TRANSCRIPT_MAX_CHARS", 1000)
+    text = "а" * 1500
+    answer = run_tool(monkeypatch, FakeClient(lambda c, m, n: ready(text, tid=m)), [1])
+    item = by_id(answer)[1]
+    assert item["truncated"] is True
+    assert item["text"] == "а" * 1000 + "... [truncated]"
+
+
+def test_a_text_of_exactly_the_limit_is_not_truncated(monkeypatch):
+    monkeypatch.setattr(server, "TRANSCRIPT_MAX_CHARS", 1000)
+    answer = run_tool(monkeypatch, FakeClient(lambda c, m, n: ready("б" * 1000, tid=m)), [1])
+    assert by_id(answer)[1]["truncated"] is False and len(by_id(answer)[1]["text"]) == 1000
+
+
+def test_invisible_characters_are_still_removed(monkeypatch):
+    answer = run_tool(monkeypatch, FakeClient(lambda c, m, n: ready("при\u200bвет", tid=m)), [1])
+    assert by_id(answer)[1]["text"] == "привет"
+
+
+def test_the_default_limit_is_a_hundred_thousand():
+    assert server.TRANSCRIPT_MAX_CHARS == 100_000
+
+
+def test_all_messages_are_read_with_one_request(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m))
+    answer = run_tool(monkeypatch, client, [1, 2, 3, 99])
+    assert client.get_messages_calls == 1
+    assert by_id(answer)[99]["error"] == "Message not found."
+
+
+def test_the_texts_for_the_user_have_no_technical_words():
+    texts = [
+        server._recording_error_text(rpc_error(code))
+        for code in ("MSG_VOICE_TOO_LONG", "TRANSCRIPTION_FAILED", "MSG_VOICE_MISSING", "X_Y")
+    ] + [server._recording_error_text(ConnectionError("x"))]
+    for text in texts:
+        for word in FORBIDDEN_WORDS:
+            assert word not in text.lower(), (word, text)
+
+
+def run_access(monkeypatch, client):
+    monkeypatch.setattr(server, "get_client", lambda account=None: client)
+
+    async def connected(cl):
+        return None
+
+    monkeypatch.setattr(server, "ensure_connected", connected)
+    return json.loads(asyncio.run(inspect.unwrap(server.check_transcription_access)()))
+
+
+def test_the_access_note_for_premium_promises_no_unlimited_length(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x"), premium=True)
+    _free(client)
+    result = run_access(monkeypatch, client)
+    assert result["is_premium"] is True
+    assert "no weekly quota or duration limit" not in result["note"]
+    assert "недельной квоты нет" in result["note"] and "не публикует" in result["note"]
+
+
+def test_the_access_note_for_a_free_account_is_unchanged(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x"), premium=False)
+    _free(client)
+    result = run_access(monkeypatch, client)
+    assert result["quota_known"] is False and "Remaining trial count" in result["note"]
