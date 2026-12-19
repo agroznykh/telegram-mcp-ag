@@ -58,6 +58,8 @@ EXPECTED_READ_ONLY_TOOLS = {
     "get_community_chats",
     "get_contact_chats",
     "get_contact_ids",
+    "get_post_comments",
+    "get_stories_feed",
     "get_custom_emoji_pack",
     "get_custom_emoji_packs",
     "get_direct_chat_by_contact",
@@ -104,6 +106,7 @@ EXPECTED_READ_ONLY_TOOLS = {
     "list_inline_buttons",
     "list_messages",
     "list_photos",
+    "list_stories",
     "list_topics",
     "preview_custom_emoji",
     "resolve_phone",
@@ -156,6 +159,23 @@ def test_file_tools_are_added_only_by_name():
     assert tools == set(EXPECTED_READ_ONLY_TOOLS) | {"download_media", "export_chat_history"}
 
 
+def test_download_story_is_added_by_name_only():
+    assert "download_story" not in set(_probe("read-only")["tools"])
+    tools = set(_probe("read-only+download_story")["tools"])
+    assert tools == set(EXPECTED_READ_ONLY_TOOLS) | {"download_story"}
+
+
+def test_set_chat_username_is_not_a_read_only_tool():
+    assert "set_chat_username" not in set(_probe("read-only")["tools"])
+
+
+def test_server_starts_with_allowed_folders_without_connecting_clients(tmp_path):
+    # TELEGRAM_ALLOWED_FOLDERS makes upstream read folders of every client at
+    # start; we connect lazily, so the import-time probe must not touch Telegram.
+    probe = _probe("read-only", TELEGRAM_ALLOWED_FOLDERS="Work")
+    assert set(probe["tools"]) == set(EXPECTED_READ_ONLY_TOOLS)
+
+
 def test_download_folder_is_set_up_only_when_a_file_tool_is_exposed(tmp_path):
     # A home of its own: loading the config writes the folder keys into it, and
     # a file shared with the next probe would carry them over.
@@ -165,11 +185,12 @@ def test_download_folder_is_set_up_only_when_a_file_tool_is_exposed(tmp_path):
         return _probe(mode, HOME=str(home), USERPROFILE=str(home))
 
     assert probe("read-only", "a")["roots"] is None
-    assert probe("all-download_media,export_chat_history", "b")["roots"] is None
+    assert probe("all-download_media,export_chat_history,download_story", "b")["roots"] is None
     assert probe("read-only+download_media", "c")["roots"]
     assert probe("all", "d")["roots"]
     assert probe("read-only+export_chat_history", "e")["roots"]
     assert probe("none+download_media", "f")["roots"]
+    assert probe("read-only+download_story", "g")["roots"]
 
 
 def test_read_only_is_the_default_when_the_mode_is_missing_or_blank(tmp_path):
