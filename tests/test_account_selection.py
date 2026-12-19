@@ -646,3 +646,44 @@ print(json.dumps(asyncio.run(main())))
     assert result["out"] == "ok"
     assert result["done"] == {"state": "closed", "in_flight": False}
     assert result["fails_kept"] is True
+
+
+def test_trial_of_another_call_is_not_taken_back_by_a_call_that_never_held_it():
+    # X passes the check while the breaker is closed (no trial), waits for the
+    # account; meanwhile the breaker opens and Z is granted the single trial.
+    # X leaving must not release Z's trial, or W would get a second one.
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    gate, breaker = runtime._floodgate()
+    waiting = asyncio.Event()
+    async def slow(label):
+        await waiting.wait()
+    connections.ensure_account_ready = slow
+    x = asyncio.ensure_future(probe(account="work"))
+    await asyncio.sleep(0.1)
+    breaker = open_breaker_with_elapsed_cooldown()
+    z = asyncio.ensure_future(probe(account="work"))
+    await asyncio.sleep(0.1)
+    z_has_trial = state(breaker)
+    x.cancel()
+    try:
+        await x
+    except asyncio.CancelledError:
+        pass
+    after_x = state(breaker)
+    w = await probe(account="work")
+    waiting.set()
+    z_out = await z
+    return {"z": z_has_trial, "after_x": after_x, "w": "Rate limit exceeded" in w, "z_out": z_out}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["z"] == {"state": "half_open", "in_flight": True}
+    assert result["after_x"] == {"state": "half_open", "in_flight": True}
+    assert result["w"] is True
+    assert result["z_out"] == "ok"

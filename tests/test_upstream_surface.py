@@ -307,3 +307,32 @@ def test_folder_allowlist_names_we_wrap_exist_and_the_wrapper_is_installed():
         "wrapped": True,
         "log": "log_unreadable",
     }
+
+
+_BREAKER_PROBE = """
+import json
+from telegram_mcp.floodgate import flood_breaker as fb
+b = fb.FloodCircuitBreaker()
+print(json.dumps({
+    "attrs": [n for n in ("_states", "_probe_in_flight", "_open_until") if not hasattr(b, n)],
+    "consts": [n for n in ("_HALF_OPEN", "_OPEN") if not hasattr(fb, n)],
+    "types": [type(b._states).__name__, type(b._probe_in_flight).__name__, type(b._open_until).__name__],
+}))
+"""
+
+
+def test_flood_breaker_private_names_we_use_exist():
+    # accounts.py gives a breaker trial back through these private names.
+    done = subprocess.run(
+        [sys.executable, "-c", _BREAKER_PROBE],
+        env={**os.environ},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {
+        "attrs": [],
+        "consts": [],
+        "types": ["dict", "set", "dict"],
+    }

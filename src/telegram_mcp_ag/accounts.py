@@ -99,8 +99,42 @@ def _account_aware(fn: Callable) -> Callable:
     return fn
 
 
+def _breaker_trial_held(tool_name: str, label: str) -> bool:
+    """Whether the breaker holds a trial for this pair right now (private names).
+
+    Never raises; False when the floodgate is off or anything looks unfamiliar.
+    """
+    try:
+        if not _runtime._get_floodgate_enabled():
+            return False
+        _, breaker = _runtime._floodgate()
+        return (tool_name, label) in breaker._probe_in_flight
+    except Exception:
+        return False
+
+
+def _trial_granted_to_this_call(tool_name: str, label: str, held_before: bool) -> bool:
+    """True when the ``check`` that just ran gave THIS call the breaker's trial.
+
+    Call it right after ``_floodgate_defer`` returned None, with ``held_before``
+    taken right before it (no ``await`` between the two, so nobody can interleave).
+    A trial held before belongs to someone else; one that appeared (HALF_OPEN and
+    in flight) was granted by this very ``check``. Never raises.
+    """
+    try:
+        if held_before or not _breaker_trial_held(tool_name, label):
+            return False
+        _, breaker = _runtime._floodgate()
+        return breaker._states.get((tool_name, label)) == _HALF_OPEN
+    except Exception:
+        return False
+
+
 def _release_breaker_trial(tool_name: str, label: str) -> None:
     """Give back a breaker trial granted to a call that never reached Telegram.
+
+    Only for a call that was itself granted the trial (see
+    ``_trial_granted_to_this_call``): a trial held by another call is not ours.
 
     ``_floodgate_settle`` would count the call as a success and close an OPEN
     breaker without any evidence, so the trial is put back instead: the pair
@@ -164,7 +198,11 @@ def with_account(
                     return answer
                 if label is not None:
                     # Gated before any client work, as upstream does.
+                    held_before = _breaker_trial_held(fn.__name__, label)
                     defer = _runtime._floodgate_defer(fn.__name__, label)
+                    own_trial = defer is None and _trial_granted_to_this_call(
+                        fn.__name__, label, held_before
+                    )
                     if defer is not None:
                         seconds, suspended = defer
                         if not suspended:
@@ -184,7 +222,7 @@ def with_account(
                             return unavailable
                         started = True
                     finally:
-                        if not started:
+                        if not started and own_trial:
                             _release_breaker_trial(fn.__name__, label)
                 token = current_account.set(label)
                 gate_token = _runtime._CURRENT_ACCOUNT.set(label)
