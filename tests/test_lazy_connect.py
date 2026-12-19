@@ -479,3 +479,195 @@ print(json.dumps({
     )
     result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
     assert result == {"connect_calls": [], "allowed": []}
+
+
+_REAL_FOLDERS = """
+from telethon import TelegramClient, types
+from telethon.errors import FloodWaitError
+from telegram_mcp import folder_allowlist
+
+requests = []
+outcomes = []   # an exception to raise, or "ok"
+thresholds = []
+
+def folder_with_chat():
+    return types.DialogFilter(
+        id=3, title=types.TextWithEntities("x", []), pinned_peers=[],
+        include_peers=[types.InputPeerChat(5)], exclude_peers=[],
+    )
+
+async def fake_call(self, request, *args, **kwargs):
+    if type(request).__name__ != "GetDialogFiltersRequest":
+        return types.User(id=1, first_name="x")  # the profile lookup after connecting
+    requests.append(type(request).__name__)
+    thresholds.append(self.flood_sleep_threshold)
+    outcome = outcomes.pop(0) if outcomes else "ok"
+    if outcome != "ok":
+        raise outcome
+    return types.messages.DialogFilters(filters=[folder_with_chat()], tags_enabled=False)
+
+TelegramClient.__call__ = fake_call
+
+def handlers(client):
+    return [h for h in client.list_event_handlers() if h[1].__class__.__name__ == "Raw"]
+"""
+
+
+def test_login_in_the_chat_attaches_one_folder_handler_and_reads_the_folders():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+async def main():
+    await server._activate_reading_tools()
+    client = runtime.clients["default"]
+    return {
+        "handlers": len(handlers(client)),
+        "allowed": sorted(folder_allowlist.allowed_chat_ids("default")),
+        "requests": requests,
+        "ready": connections.is_ready("default"),
+        "pending": sorted(connections._folders_pending),
+    }
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script, accounts=(), TELEGRAM_ALLOWED_FOLDERS="3")
+    assert result["handlers"] == 1
+    assert result["allowed"] == [-5]
+    assert result["requests"] == ["GetDialogFiltersRequest"]
+    assert result["ready"] is True and result["pending"] == []
+
+
+def test_activating_twice_does_not_attach_a_second_folder_handler():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+async def main():
+    await server._activate_reading_tools()
+    await server._activate_reading_tools()
+    return len(handlers(runtime.clients["default"]))
+
+print(json.dumps({"handlers": asyncio.run(main())}))
+"""
+    )
+    assert _run(script, accounts=(), TELEGRAM_ALLOWED_FOLDERS="3")["handlers"] == 1
+
+
+def test_lazy_connection_reads_folders_and_adds_no_second_handler():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+# Upstream's install at start attached the handler (no connection needed).
+client = runtime.clients["work"]
+asyncio.run(folder_allowlist.install("work", client))
+requests.clear()
+asyncio.run(connections.ensure_account_ready("work"))
+print(json.dumps({
+    "handlers": len(handlers(client)),
+    "requests": requests,
+    "allowed": sorted(folder_allowlist.allowed_chat_ids("work")),
+}))
+"""
+    )
+    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
+    assert result["handlers"] == 1
+    assert result["requests"] == ["GetDialogFiltersRequest"]
+    assert result["allowed"] == [-5]
+
+
+def test_a_failed_folder_read_is_retried_on_the_next_call_but_not_in_a_storm():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+outcomes.append(RuntimeError("network"))
+
+async def main():
+    out = {}
+    out["first"] = await connections.ensure_account_ready("work")
+    out["pending_after_first"] = sorted(connections._folders_pending)
+    out["allowed_after_first"] = sorted(folder_allowlist.allowed_chat_ids("work"))
+    # Immediately again: upstream's minimal gap has not passed, no new request.
+    await connections.ensure_account_ready("work")
+    out["requests_in_gap"] = len(requests)
+    folder_allowlist._refresh_not_before["work"] = 0.0
+    await connections.ensure_account_ready("work")
+    out["requests_after_gap"] = len(requests)
+    out["pending_after_retry"] = sorted(connections._folders_pending)
+    out["allowed_after_retry"] = sorted(folder_allowlist.allowed_chat_ids("work"))
+    # Loaded: no more reads on later calls.
+    await connections.ensure_account_ready("work")
+    out["requests_final"] = len(requests)
+    return out
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
+    assert result["first"] is None
+    assert result["pending_after_first"] == ["work"] and result["allowed_after_first"] == []
+    assert result["requests_in_gap"] == 1 and result["requests_after_gap"] == 2
+    assert result["pending_after_retry"] == [] and result["allowed_after_retry"] == [-5]
+    assert result["requests_final"] == 2
+
+
+def test_a_flood_wait_in_the_folder_read_is_raised_at_once_and_retried_later():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+client = runtime.clients["work"]
+client.flood_sleep_threshold = 60
+outcomes.append(FloodWaitError(request=None, capture=30))
+
+async def main():
+    await connections.ensure_account_ready("work")
+    return {
+        "thresholds": thresholds,
+        "restored": client.flood_sleep_threshold,
+        "pending": sorted(connections._folders_pending),
+        "not_before_in_future": folder_allowlist._refresh_not_before["work"] > time.monotonic() + 20,
+        "allowed": sorted(folder_allowlist.allowed_chat_ids("work")),
+        "holds": len(connections._flood_holds),
+    }
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
+    assert result["thresholds"] == [0]
+    assert result["restored"] == 60 and result["holds"] == 0
+    assert result["pending"] == ["work"] and result["allowed"] == []
+    assert result["not_before_in_future"] is True
+
+
+def test_the_flood_threshold_is_restored_when_the_read_fails_and_is_not_touched_outside():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+client = runtime.clients["work"]
+client.flood_sleep_threshold = 45
+outcomes.append(RuntimeError("boom"))
+asyncio.run(connections.ensure_account_ready("work"))
+print(json.dumps({"after": client.flood_sleep_threshold, "during": thresholds}))
+"""
+    )
+    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
+    assert result == {"after": 45, "during": [0]}
+
+
+def test_folders_are_not_retried_without_the_setting():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+asyncio.run(connections.ensure_account_ready("work"))
+asyncio.run(connections.ensure_account_ready("work"))
+print(json.dumps({"requests": requests}))
+"""
+    )
+    assert _run(script)["requests"] == []

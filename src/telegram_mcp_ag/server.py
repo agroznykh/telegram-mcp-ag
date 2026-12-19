@@ -862,7 +862,7 @@ async def _activate_reading_tools() -> str:
     _HIDDEN_TOOLS.clear()
     # Connected and authorized by the login: not to be connected again.
     for label, cl in _runtime.clients.items():
-        await _connections.load_folders(label, cl)
+        await _connections.load_folders(label, cl, install=True)
         _connections.mark_ready(label)
 
     # StringSession keeps no entity cache, so the first chat lookup would
