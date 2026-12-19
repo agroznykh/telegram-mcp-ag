@@ -33,8 +33,12 @@ from telethon.errors.rpcerrorlist import (
     AuthKeyPermEmptyError,
     AuthKeyUnregisteredError,
     SessionExpiredError,
+    SessionPasswordNeededError,
     SessionRevokedError,
+    UserDeactivatedBanError,
+    UserDeactivatedError,
 )
+from telethon.errors.rpcbaseerrors import UnauthorizedError
 
 from telegram_mcp_ag import config as _config
 from telegram_mcp_ag import relogin as _relogin
@@ -57,6 +61,8 @@ RETRY_AFTER_SECONDS = 60.0
 REVOKED = "revoked"
 DUPLICATE = "duplicate"
 WRONG_ACCOUNT = "wrong_account"
+# The account itself is deleted or banned by Telegram: logging in again will not help.
+DEACTIVATED = "deactivated"
 TRANSIENT = "transient"
 
 # What Telegram answers for a session that is gone for good: revoked in
@@ -118,7 +124,13 @@ def session_error_kind(error: BaseException) -> Optional[str]:
     """
     if isinstance(error, AuthKeyDuplicatedError):
         return DUPLICATE
+    if isinstance(error, (UserDeactivatedError, UserDeactivatedBanError)):
+        return DEACTIVATED
     if isinstance(error, _REVOKED_ERRORS):
+        return REVOKED
+    # Any other 401 means Telegram no longer accepts this session. Not the 2FA
+    # password prompt: that is a step of logging in, not a lost session.
+    if isinstance(error, UnauthorizedError) and not isinstance(error, SessionPasswordNeededError):
         return REVOKED
     return None
 
@@ -202,6 +214,13 @@ def lost_text(label: str, kind: str, deleted: bool = False) -> str:
     """
     if deleted:
         return _single_text()
+    if kind == DEACTIVATED:
+        others = " Сессии остальных аккаунтов не тронуты." if len(_runtime.clients) > 1 else ""
+        return (
+            f"Аккаунт Telegram `{_quoted(label)}` удалён или заблокирован самим Telegram: "
+            f"войти в него заново не получится.{others} Разбираться нужно с поддержкой "
+            "Telegram (telegram.org/support) — пересоздание сессии здесь не поможет."
+        )
     try:
         command = _relogin.instructions(label)
     except _config.ConfigError:
@@ -231,7 +250,7 @@ def _forget_dead_session(label: str, kind: str) -> bool:
     Returns whether the session really was removed from config.env (a read-only
     file, or a session that lives in the client's own environment, leaves it).
     """
-    if not is_single() or kind == WRONG_ACCOUNT:
+    if not is_single() or kind in (WRONG_ACCOUNT, DEACTIVATED):
         return False
     try:
         return _config.clear_session(label=label)

@@ -22,11 +22,16 @@ import pytest
 from telethon import events
 from telethon.crypto import AuthKey
 from telethon.errors import BadRequestError
+from telethon.errors.rpcbaseerrors import ServerError, TimedOutError
 from telethon.errors.rpcerrorlist import (
     AuthKeyUnregisteredError,
     FloodPremiumWaitError,
     FloodWaitError,
     PremiumAccountRequiredError,
+    PhoneCodeInvalidError,
+    SessionPasswordNeededError,
+    UserDeactivatedBanError,
+    UserDeactivatedError,
 )
 from telethon.sessions import StringSession
 from telethon.tl import functions, types
@@ -135,6 +140,7 @@ class FakeClient:
         return asyncio.ensure_future(later())
 
     async def get_me(self):
+        self.get_me_calls = getattr(self, "get_me_calls", 0) + 1
         return SimpleNamespace(premium=self.premium)
 
     async def get_input_entity(self, entity):
@@ -143,6 +149,9 @@ class FakeClient:
     async def get_messages(self, entity, ids=None):
         self.get_messages_calls = getattr(self, "get_messages_calls", 0) + 1
         if isinstance(ids, list):
+            if getattr(self, "skip_unknown_ids", False):
+                # Telegram's way: an id it does not know is simply not in the answer.
+                return [self._messages[i] for i in ids if i in self._messages]
             return [self._messages.get(i) for i in ids]
         return self._messages.get(ids)
 
@@ -831,7 +840,7 @@ def test_wait_phrase(seconds, text):
 
 @pytest.mark.parametrize("reason, wait", [("flood_wait", 40), ("rate_limit", 25), ("time_budget", None), (None, None)])
 def test_incomplete_message_has_no_technical_words(reason, wait):
-    message = server._incomplete_user_message(9, 26, reason, wait)
+    message = server._incomplete_user_message(9, 0, 17, reason, wait)
     assert message.startswith("Расшифровано 9 из 26.")
     for word in ("FloodWait", "flood", "API", "квота запросов", "RPC"):
         assert word.lower() not in message.lower()
@@ -899,16 +908,6 @@ def test_any_other_refusal_names_only_the_code(monkeypatch):
     assert by_id(answer)[2]["text"] == "ok"
 
 
-def test_a_broken_connection_on_one_recording_keeps_the_ready_ones(monkeypatch):
-    def reply(client, msg_id, n):
-        return ConnectionError("secret detail") if msg_id == 2 else ready(f"text {msg_id}", tid=msg_id)
-
-    answer = run_tool(monkeypatch, FakeClient(reply), [1, 2, 3])
-    items = by_id(answer)
-    assert "ConnectionError" in items[2]["error"] and "secret detail" not in items[2]["error"]
-    assert items[1]["text"] == "text 1" and items[3]["text"] == "text 3"
-
-
 def test_a_premium_refusal_of_any_kind_is_the_quota(monkeypatch):
     error = BadRequestError(None, "PREMIUM_ACCOUNT_REQUIRED", 403)
     client = FakeClient(lambda c, m, n: error if m == 2 else ready("x", tid=m), premium=False)
@@ -939,6 +938,7 @@ def test_a_broken_connection_on_the_repeated_request_leaves_it_pending(monkeypat
     answer = run_tool(monkeypatch, FakeClient(reply), [1])
     assert by_id(answer)[1]["pending"] is True
     assert answer["remaining_message_ids"] == [1]
+    assert answer["stopped_reason"] == "connection"
 
 
 @pytest.mark.parametrize("on_repeat", [False, True])
@@ -1082,7 +1082,7 @@ def test_the_texts_for_the_user_have_no_technical_words():
     texts = [
         server._recording_error_text(rpc_error(code))
         for code in ("MSG_VOICE_TOO_LONG", "TRANSCRIPTION_FAILED", "MSG_VOICE_MISSING", "X_Y")
-    ] + [server._recording_error_text(ConnectionError("x"))]
+    ] + [server._recording_error_text(TypeError("x"))]
     for text in texts:
         for word in FORBIDDEN_WORDS:
             assert word not in text.lower(), (word, text)
@@ -1112,3 +1112,289 @@ def test_the_access_note_for_a_free_account_is_unchanged(monkeypatch):
     _free(client)
     result = run_access(monkeypatch, client)
     assert result["quota_known"] is False and "Remaining trial count" in result["note"]
+
+
+# ---------------------------------------------------------------------------
+# Chat 3, review: ids, error names, our bugs, connection, Premium, limits, words
+# ---------------------------------------------------------------------------
+
+
+def test_an_id_telegram_leaves_out_does_not_shift_the_others(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready(f"text {m}", tid=m))
+    client.skip_unknown_ids = True
+    answer = run_tool(monkeypatch, client, [1, 99, 3])
+    items = by_id(answer)
+    assert items[99]["error"] == "Message not found."
+    assert items[1]["text"] == "text 1" and items[3]["text"] == "text 3"
+    assert client.sent == [1, 3]
+
+
+def test_an_id_repeated_in_the_input_is_asked_for_once(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready(f"text {m}", tid=m))
+    client.skip_unknown_ids = True
+    answer = run_tool(monkeypatch, client, [5, 5, 7])
+    assert client.sent == [5, 7]
+    assert [m["message_id"] for m in answer["messages"]] == [5, 7]
+    assert by_id(answer)[7]["text"] == "text 7"
+
+
+def test_the_error_name_comes_from_the_class_when_telethon_has_one():
+    # For a known error `message` holds the kind (BAD_REQUEST), the name is in Telethon's table.
+    error = PhoneCodeInvalidError(None)
+    assert error.message == "BAD_REQUEST"
+    assert server._telegram_error_code(error) == "PHONE_CODE_INVALID"
+    assert server._telegram_error_code(rpc_error("SOMETHING_NEW_42")) == "SOMETHING_NEW_42"
+
+
+def test_a_known_class_with_premium_in_its_name_is_the_quota(monkeypatch):
+    class _Known(BadRequestError):
+        pass
+
+    monkeypatch.setitem(server._rpc_names(), _Known, "PREMIUM_REQUIRED_SOMETHING")
+    assert server._is_quota_error(_Known(None, "BAD_REQUEST", 400))
+
+
+def test_our_own_bug_on_one_recording_is_logged_and_keeps_the_rest(monkeypatch, capsys):
+    def reply(client, msg_id, n):
+        return TypeError("secret detail") if msg_id == 2 else ready(f"text {msg_id}", tid=msg_id)
+
+    answer = run_tool(monkeypatch, FakeClient(reply), [1, 2, 3])
+    items = by_id(answer)
+    assert "TypeError" in items[2]["error"] and "secret detail" not in items[2]["error"]
+    assert "связаться" not in items[2]["error"]
+    assert items[1]["text"] == "text 1" and items[3]["text"] == "text 3"
+    err = capsys.readouterr().err
+    assert "Traceback" in err and "TypeError: secret detail" in err
+
+
+def test_our_own_bug_on_the_repeated_request_is_logged_and_the_recording_stays_pending(monkeypatch, capsys):
+    def reply(client, msg_id, n):
+        return pending(11) if n == 1 else KeyError("x")
+
+    answer = run_tool(monkeypatch, FakeClient(reply), [1])
+    assert by_id(answer)[1]["pending"] is True and answer["remaining_message_ids"] == [1]
+    assert "KeyError" in capsys.readouterr().err
+
+
+def test_a_valueerror_that_is_not_telethons_is_a_bug(monkeypatch, capsys):
+    answer = run_tool(monkeypatch, FakeClient(lambda c, m, n: ValueError("odd")), [1])
+    assert "сбоя в самом сервере" in by_id(answer)[1]["error"]
+    assert "ValueError: odd" in capsys.readouterr().err
+
+
+CONNECTION_ERRORS = [
+    pytest.param(lambda: ConnectionError("x"), id="connection"),
+    pytest.param(lambda: OSError("x"), id="oserror"),
+    pytest.param(lambda: ValueError("Request was unsuccessful 5 time(s)"), id="unsuccessful"),
+    pytest.param(lambda: ServerError(None, "INTERNAL", 500), id="server-500"),
+    pytest.param(lambda: TimedOutError(None, "Timeout", -503), id="timeout-503"),
+]
+
+
+@pytest.mark.parametrize("make_error", CONNECTION_ERRORS)
+def test_a_broken_connection_on_the_first_request_leaves_everything_for_the_next_call(monkeypatch, make_error):
+    client = FakeClient(lambda c, m, n: make_error())
+    answer = run_tool(monkeypatch, client, [1, 2, 3])
+    assert client.sent == [1]  # sending stops: the connection is down for all of them
+    assert answer["complete"] is False and answer["stopped_reason"] == "connection"
+    assert answer["remaining_message_ids"] == [1, 2, 3] and answer["processed_message_ids"] == []
+    assert answer["next_call"]["message_ids"] == [1, 2, 3]
+    assert "Связь с Telegram" in answer["user_message"]
+    for word in FORBIDDEN_WORDS:
+        assert word not in answer["user_message"].lower()
+
+
+def test_a_broken_connection_in_the_middle_keeps_the_ready_ones(monkeypatch):
+    def reply(client, msg_id, n):
+        return ConnectionError("x") if msg_id == 2 else ready(f"text {msg_id}", tid=msg_id)
+
+    answer = run_tool(monkeypatch, FakeClient(reply), [1, 2, 3])
+    assert by_id(answer)[1]["text"] == "text 1"
+    assert answer["remaining_message_ids"] == [2, 3] and answer["processed_message_ids"] == [1]
+    assert "Расшифровано 1 из 3" in answer["user_message"]
+
+
+def test_a_transient_telegram_error_on_the_repeated_request_is_not_final(monkeypatch):
+    def reply(client, msg_id, n):
+        return pending(11) if n == 1 else ServerError(None, "INTERNAL", 500)
+
+    answer = run_tool(monkeypatch, FakeClient(reply), [1])
+    assert by_id(answer)[1]["pending"] is True and "error" not in by_id(answer)[1]
+    assert answer["stopped_reason"] == "connection"
+
+
+@pytest.mark.parametrize("error", [UserDeactivatedError(None), UserDeactivatedBanError(None)])
+def test_a_deleted_or_banned_account_is_a_session_error_not_a_recording_error(monkeypatch, error):
+    seen = stub_error_formatter(monkeypatch)
+    client = FakeClient(lambda c, m, n: error if m == 2 else ready("x", tid=m))
+    answer = run_tool(monkeypatch, client, [1, 2])
+    assert answer["_raw"] == "RELOGIN" and seen == [error]
+
+
+def test_kinds_of_a_lost_session():
+    kind = server._connections.session_error_kind
+    connections = server._connections
+    assert kind(UserDeactivatedError(None)) == connections.DEACTIVATED
+    assert kind(UserDeactivatedBanError(None)) == connections.DEACTIVATED
+    assert kind(AuthKeyUnregisteredError(None)) == connections.REVOKED
+    assert kind(rpc_error("X")) is None
+    # any other 401 is a session Telegram no longer accepts; the 2FA prompt is not
+    from telethon.errors.rpcbaseerrors import UnauthorizedError
+
+    assert kind(UnauthorizedError(None, "UNAUTHORIZED", 401)) == connections.REVOKED
+    assert kind(SessionPasswordNeededError(None)) is None
+
+
+def test_the_text_for_a_deactivated_account_does_not_offer_a_new_login():
+    text = server._connections.lost_text("work", server._connections.DEACTIVATED)
+    assert "удалён или заблокирован" in text and "--relogin" not in text and "Relogin" not in text
+
+
+def test_premium_bought_after_the_status_was_cached_is_noticed_before_a_refusal(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=True)
+    _free(client)
+    server._account_state(client)["is_premium"] = False  # cached before the purchase
+    long_message(client, 1, 900)
+    long_message(client, 2, 900)
+    answer = run_tool(monkeypatch, client, [1, 2])
+    assert client.sent == [1, 2] and by_id(answer)[1]["text"] == "x"
+    assert client.get_me_calls == 1
+
+
+def test_a_still_free_account_is_refused_with_one_status_check(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+    _free(client)
+    server._account_state(client)["is_premium"] = False
+    long_message(client, 1, 900)
+    long_message(client, 2, 900)
+    answer = run_tool(monkeypatch, client, [1, 2])
+    assert client.sent == [] and "5 минут" in by_id(answer)[1]["error"]
+    assert client.get_me_calls == 1
+
+
+def test_no_status_check_when_nothing_is_refused(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+    _free(client)
+    server._account_state(client)["is_premium"] = False
+    run_tool(monkeypatch, client, [1])
+    assert getattr(client, "get_me_calls", 0) == 0
+
+
+class ConfigClient(FakeClient):
+    """Answers help.getAppConfig the way the test says, and records how it was asked."""
+
+    def __init__(self, *args, config=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.config = config
+        self.config_calls = []
+
+    async def _call(self, sender, request, **kwargs):
+        if isinstance(request, functions.help.GetAppConfigRequest):
+            self.config_calls.append(kwargs)
+            answer = self.config(self) if callable(self.config) else self.config
+            if inspect.isawaitable(answer):
+                answer = await answer
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        return await super()._call(sender, request, **kwargs)
+
+
+def app_config(**values):
+    return SimpleNamespace(
+        config=SimpleNamespace(
+            value=[
+                SimpleNamespace(key=key, value=SimpleNamespace(value=value))
+                for key, value in values.items()
+            ]
+        )
+    )
+
+
+FULL_CONFIG = app_config(transcribe_audio_trial_weekly_number=3, transcribe_audio_trial_duration_max=300)
+
+
+def test_the_limits_are_read_without_sleeping_through_a_flood_wait(monkeypatch):
+    client = ConfigClient(lambda c, m, n: ready("x", tid=m), premium=False, config=FULL_CONFIG)
+    long_message(client, 1, 900)
+    answer = run_tool(monkeypatch, client, [1])
+    assert client.config_calls == [{"flood_sleep_threshold": 0}]
+    assert "5 минут" in by_id(answer)[1]["error"]
+
+
+def test_a_flood_wait_on_the_limits_means_unknown_and_is_not_repeated_until_it_is_over(monkeypatch):
+    flood = FloodWaitError(None, capture=600)
+    client = ConfigClient(lambda c, m, n: ready("x", tid=m), premium=False, config=flood)
+    long_message(client, 1, 900)
+    answer = run_tool(monkeypatch, client, [1])
+    assert client.sent == [1] and by_id(answer)[1]["text"] == "x"  # not refused: the limit is unknown
+    long_message(client, 2, 900)
+    run_tool(monkeypatch, client, [2])
+    assert len(client.config_calls) == 1
+
+
+def test_a_flood_wait_on_the_limits_is_remembered_for_as_long_as_it_lasts(monkeypatch):
+    client = ConfigClient(lambda c, m, n: ready("x", tid=m), premium=False,
+                          config=FloodWaitError(None, capture=600))
+    for message_id in (1, 2, 3):
+        long_message(client, message_id, 900)
+    now = {"t": 1000.0}
+    monkeypatch.setattr(server, "_now", lambda: now["t"])
+    run_tool(monkeypatch, client, [1])
+    now["t"] += 300  # a short failure would be tried again by now; a 600 s flood not
+    run_tool(monkeypatch, client, [2])
+    assert len(client.config_calls) == 1
+    now["t"] += 400
+    run_tool(monkeypatch, client, [3])
+    assert len(client.config_calls) == 2
+
+
+def test_a_config_without_the_keys_is_not_asked_for_again(monkeypatch):
+    client = ConfigClient(lambda c, m, n: ready("x", tid=m), premium=False, config=app_config())
+    long_message(client, 1, 900)
+    long_message(client, 2, 900)
+    run_tool(monkeypatch, client, [1])
+    run_tool(monkeypatch, client, [2])
+    assert len(client.config_calls) == 1 and client.sent == [1, 2]
+
+
+def test_a_read_of_the_limits_that_hangs_is_cut_off_and_does_not_refuse(monkeypatch):
+    async def hang(cl):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(server, "LIMITS_READ_SECONDS", 1.0)
+    client = ConfigClient(lambda c, m, n: ready("x", tid=m), premium=False, config=hang)
+    long_message(client, 1, 900)
+    started = time.monotonic()
+    answer = run_tool(monkeypatch, client, [1], max_runtime_seconds=20)
+    assert time.monotonic() - started < 10
+    assert client.sent == [1] and by_id(answer)[1]["text"] == "x"
+
+
+def test_the_limits_read_is_skipped_when_the_call_has_no_time_left(monkeypatch):
+    client = ConfigClient(lambda c, m, n: ready("x", tid=m), premium=False, config=FULL_CONFIG)
+    long_message(client, 1, 900)
+    assert asyncio.run(server._free_duration_limit(client, [{"duration": 900}], 1.5)) is None
+    assert client.config_calls == []
+
+
+def test_the_incomplete_message_names_refusals_apart_from_what_is_left(monkeypatch):
+    client = FakeClient(
+        lambda c, m, n: pending(m) if m == 6 else ready(f"text {m}", tid=m), premium=False
+    )
+    _free(client)
+    long_message(client, 4, 900)
+    long_message(client, 5, 900)
+    answer = run_tool(monkeypatch, client, [1, 2, 3, 4, 5, 6])
+    assert answer["remaining_message_ids"] == [6]
+    message = answer["user_message"]
+    assert message.startswith("Расшифровано 3 из 6.")
+    assert "2 записи" in message and "повторять их не нужно" in message
+    assert "1 запись" in message
+
+
+def test_the_incomplete_message_counts_from_what_is_left():
+    message = server._incomplete_user_message(3, 2, 1, "flood_wait", 40)
+    assert message.startswith("Расшифровано 3 из 6.") and "осталась 1 запись" not in message
+    assert "осталось 1 запись" in message and "около 40 секунд" in message
+    assert "не нужно" not in server._incomplete_user_message(3, 0, 2, None, None)
