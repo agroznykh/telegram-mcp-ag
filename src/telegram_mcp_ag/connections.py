@@ -23,6 +23,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Optional
 
+from telegram_mcp import folder_allowlist as _folders
 from telegram_mcp import runtime as _runtime
 from telethon.errors.rpcerrorlist import (
     AuthKeyDuplicatedError,
@@ -307,6 +308,23 @@ async def _release(label: str, client) -> None:
         pass
 
 
+async def load_folders(label: str, client) -> None:
+    """Read the folders of TELEGRAM_ALLOWED_FOLDERS for a just connected account.
+
+    Upstream's ``_main`` reads them at start, when nothing is connected here, so
+    that read fails and leaves the account with no allowed chat (fail closed).
+    Its handler of folder updates is attached by that same call, so only the
+    read is repeated now. A failed read is logged by upstream and keeps the
+    account closed; it never fails the connection.
+    """
+    if not _folders.is_configured():
+        return
+    try:
+        await _folders.refresh(label, client)
+    except Exception as exc:
+        print(f"Folders of '{label}' not loaded: {type(exc).__name__}", file=sys.stderr)
+
+
 async def _connect(label: str, client) -> None:
     """The one connecting task of an account. Never raises: it records the outcome."""
     from telegram_mcp import runner
@@ -327,6 +345,7 @@ async def _connect(label: str, client) -> None:
             return
         mark_lost(label, exc, _connect_error_kind(exc))
         return
+    await load_folders(label, client)
     _failures.pop(label, None)
     _ready.add(label)
     _warm_up(label, client)

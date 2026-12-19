@@ -169,10 +169,10 @@ def test_set_chat_username_is_not_a_read_only_tool():
     assert "set_chat_username" not in set(_probe("read-only")["tools"])
 
 
-def test_server_starts_with_allowed_folders_without_connecting_clients(tmp_path):
-    # TELEGRAM_ALLOWED_FOLDERS makes upstream read folders of every client at
-    # start; we connect lazily, so the import-time probe must not touch Telegram.
-    probe = _probe("read-only", TELEGRAM_ALLOWED_FOLDERS="Work")
+def test_server_imports_with_allowed_folders_and_registers_the_read_tools():
+    # Only the import-time probe: it must not touch Telegram. That a real start
+    # connects no client is checked in test_lazy_connect.py.
+    probe = _probe("read-only", TELEGRAM_ALLOWED_FOLDERS="3")
     assert set(probe["tools"]) == set(EXPECTED_READ_ONLY_TOOLS)
 
 

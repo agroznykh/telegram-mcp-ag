@@ -394,3 +394,88 @@ print(json.dumps({"first": first, "labels": list(runtime.clients),
     result = _run(script)
     assert result["labels"] == ["personal"] and result["failure"] is False
     assert "`work`" in result["first"]
+
+
+_FOLDERS = """
+from telegram_mcp import folder_allowlist
+refreshed = []
+refresh_failure = []
+
+async def fake_refresh(label, client):
+    refreshed.append([label, client is runtime.clients[label]])
+    if refresh_failure:
+        raise refresh_failure[0]
+
+folder_allowlist.refresh = fake_refresh
+"""
+
+
+def test_folders_are_read_after_the_lazy_connection_when_they_are_configured():
+    script = (
+        _PREAMBLE
+        + _FOLDERS
+        + """
+out = asyncio.run(connections.ensure_account_ready("work"))
+print(json.dumps({"answer": out, "refreshed": refreshed, "ready": connections.is_ready("work")}))
+"""
+    )
+    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
+    assert result == {"answer": None, "refreshed": [["work", True]], "ready": True}
+
+
+def test_folders_are_not_read_without_the_setting():
+    script = (
+        _PREAMBLE
+        + _FOLDERS
+        + """
+out = asyncio.run(connections.ensure_account_ready("work"))
+print(json.dumps({"answer": out, "refreshed": refreshed}))
+"""
+    )
+    result = _run(script)
+    assert result == {"answer": None, "refreshed": []}
+
+
+def test_a_failed_folder_read_does_not_break_the_connection():
+    script = (
+        _PREAMBLE
+        + _FOLDERS
+        + """
+refresh_failure.append(RuntimeError("boom"))
+out = asyncio.run(connections.ensure_account_ready("work"))
+print(json.dumps({
+    "answer": out,
+    "refreshed": refreshed,
+    "ready": connections.is_ready("work"),
+    "allowed": sorted(folder_allowlist.allowed_chat_ids("work")),
+}))
+"""
+    )
+    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
+    assert result["answer"] is None
+    assert result["ready"] is True
+    assert result["refreshed"] == [["work", True]]
+    # Fail closed: nothing is let through by a folder.
+    assert result["allowed"] == []
+
+
+def test_start_with_folders_connects_no_client_and_allows_no_folder_chat():
+    script = (
+        _PREAMBLE
+        + """
+from telegram_mcp import folder_allowlist
+async def no_serve(transport):
+    return None
+runner._serve = no_serve
+try:
+    asyncio.run(runner._main())
+except SystemExit:
+    pass
+print(json.dumps({
+    "connect_calls": connect_calls,
+    "allowed": sorted(folder_allowlist.allowed_chat_ids("work")),
+}))
+"""
+    )
+    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
+    assert result == {"connect_calls": [], "allowed": []}
