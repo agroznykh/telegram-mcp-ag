@@ -664,3 +664,20 @@ grep -n "5c044a1\|eb98c004" pyproject.toml                         # тольк�
 - **Сомнения.** (1) Если пределы нельзя прочитать, а квота правда кончилась, каждая следующая запись тратит
   запрос и получает неясный отказ вместо мгновенного «квота исчерпана». (2) `PREMIUM_CURRENTLY_UNAVAILABLE`
   как остановка `connection` — выбор без живой проверки.
+
+### Итог чата 4 (часть А: без живой проверки и PR)
+
+- **Сделано.** Скилл `telegram-digest` 1.8 (раздел «Расшифровка»: п. 5 про ручной повтор `pending` убран;
+  продолжение по `next_call`, `retry_after`, `stopped_reason` включая `connection`, `partial_text`,
+  `truncated`, окончательные `error` по записям, неясный отказ «длинная или квота» без утверждения про квоту,
+  `deactivated` без «войти заново»); zip пересобран (`telegram-digest-skill-1.8.zip`, 1.7 удалён), хеш 1.8 —
+  `10f613a70087dcd56f17b5aa8dde2f7b2cf512a660f254c7e6c0474e92c45a3d` в `SKILL_VERSIONS`.
+  `TECHNICAL.md`: описание `transcribe_voice_messages` (слот на посылку, раунды, ожидание события, бюджет,
+  `rate_limit`/`flood_wait`/`connection`, `pending`, ошибки по записи, отсечка длинных, `truncated`, формат ответа,
+  проверка 17.12.2026), `check_transcription_access`, абзац про пробу автомата FloodGate (Р-19); раздел папок (Р-18)
+  сверен — актуален. `README.md`: строка про Premium (Р-13). Версия 0.10.0 в `pyproject.toml` и `__init__.py`.
+  `CHANGELOG.md`: запись 0.10.0 и дополнения «Что умеет сейчас».
+- **Проверено.** Полный прогон `.venv/bin/python -m pytest` — 710 passed, 2 skipped; `build_zip.py` даёт тот же zip
+  (`git status` чист по `.claude/skills` после повторной сборки); `TranscribeAudioRequest` в `server.py` — только через
+  `_send_transcribe_request`; пин — только новый SHA.
+- **Осталось:** итоговое ревью фазы, живая проверка (Р-17, «ок» владельца есть), PR в `main`, «Итог реализации», статус в `PLAN.md`.
