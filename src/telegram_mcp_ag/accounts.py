@@ -100,15 +100,19 @@ def _account_aware(fn: Callable) -> Callable:
 
 
 def _breaker_trial_held(tool_name: str, label: str) -> bool:
-    """Whether the breaker holds a trial for this pair right now (private names).
+    """Whether another call holds the breaker's trial for this pair right now.
 
-    Never raises; False when the floodgate is off or anything looks unfamiliar.
+    A trial is held only in HALF_OPEN: upstream leaves the key in
+    ``_probe_in_flight`` after a trial that flooded (OPEN) or in a closed
+    breaker, and ``check`` ignores such a leftover. Private names; never raises,
+    False when the floodgate is off or anything looks unfamiliar.
     """
     try:
         if not _runtime._get_floodgate_enabled():
             return False
         _, breaker = _runtime._floodgate()
-        return (tool_name, label) in breaker._probe_in_flight
+        key = (tool_name, label)
+        return key in breaker._probe_in_flight and breaker._states.get(key) == _HALF_OPEN
     except Exception:
         return False
 
@@ -118,16 +122,11 @@ def _trial_granted_to_this_call(tool_name: str, label: str, held_before: bool) -
 
     Call it right after ``_floodgate_defer`` returned None, with ``held_before``
     taken right before it (no ``await`` between the two, so nobody can interleave).
-    A trial held before belongs to someone else; one that appeared (HALF_OPEN and
-    in flight) was granted by this very ``check``. Never raises.
+    In HALF_OPEN ``check`` refuses everyone while a trial is held, so a trial held
+    before belongs to someone else; one that appeared (HALF_OPEN and in flight,
+    not held before) was granted by this very ``check``. Never raises.
     """
-    try:
-        if held_before or not _breaker_trial_held(tool_name, label):
-            return False
-        _, breaker = _runtime._floodgate()
-        return breaker._states.get((tool_name, label)) == _HALF_OPEN
-    except Exception:
-        return False
+    return not held_before and _breaker_trial_held(tool_name, label)
 
 
 def _release_breaker_trial(tool_name: str, label: str) -> None:

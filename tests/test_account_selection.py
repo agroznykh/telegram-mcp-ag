@@ -687,3 +687,41 @@ print(json.dumps(asyncio.run(main())))
     assert result["after_x"] == {"state": "half_open", "in_flight": True}
     assert result["w"] is True
     assert result["z_out"] == "ok"
+
+
+def test_trial_is_given_back_after_a_trial_that_flooded_left_its_key_behind():
+    # Upstream keeps the key in _probe_in_flight when the trial floods (OPEN):
+    # that leftover is not a held trial, so the next call is granted its own trial
+    # and must give it back when it leaves early.
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    breaker = open_breaker_with_elapsed_cooldown()
+    breaker.check("probe", "work")                       # trial granted to someone
+    breaker.record_flood("probe", "work", retry_after_sec=100000)   # ... and it flooded
+    breaker._open_until[KEY] = -1.0                      # cooldown over again
+    left = state(breaker)
+    waiting = asyncio.Event()
+    async def slow(label):
+        await waiting.wait()
+    connections.ensure_account_ready = slow
+    task = asyncio.ensure_future(probe(account="work"))
+    await asyncio.sleep(0.1)
+    during = state(breaker)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    return {"left": left, "during": during, "after": state(breaker), "next": next_check_grants(breaker)}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["left"] == {"state": "open", "in_flight": True}
+    assert result["during"] == {"state": "half_open", "in_flight": True}
+    assert result["after"] == {"state": "open", "in_flight": False}
+    assert result["next"] == "granted"
