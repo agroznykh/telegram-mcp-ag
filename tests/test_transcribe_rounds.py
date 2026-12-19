@@ -378,6 +378,28 @@ def test_text_pushed_while_the_repeated_request_fails_is_used(monkeypatch):
     answer = run_tool(monkeypatch, client, [1])
     assert answer["messages"][0]["text"] == "final text"
     assert answer["complete"] is True
+    assert "stopped_reason" not in answer
+    assert "retry_after" not in answer
+    assert "user_message" not in answer
+
+
+def test_pending_from_an_early_round_is_looked_at_again_before_the_answer(monkeypatch):
+    # 12 ids in rounds of 6: message 1 stays pending through its wait and repeat, its
+    # text comes during round 2.
+    async def reply(client, msg_id, n):
+        if msg_id == 1:
+            return pending(100, "part")
+        if msg_id == 7:
+            await client.push(100, "final text")
+        return ready("t", tid=msg_id)
+
+    client = FakeClient(reply)
+    answer = run_tool(monkeypatch, client, list(range(1, 13)), max_chunk_messages=6)
+    items = by_id(answer)
+    assert items[1]["text"] == "final text"
+    assert items[1]["pending"] is False
+    assert answer["complete"] is True
+    assert answer["remaining_message_ids"] == []
 
 
 def test_no_update_means_exactly_one_repeated_request(monkeypatch):
@@ -743,6 +765,35 @@ def test_the_answer_of_each_request_updates_the_known_quota(monkeypatch):
     answer = run_tool(monkeypatch, client, [1, 2])
     assert server._account_state(client)["trial_remains_num"] == 1
     assert by_id(answer)[2]["trial_remains_num"] == 1
+
+
+def test_a_pending_recording_is_not_cut_by_the_spent_quota_on_repeat(monkeypatch):
+    # Quota 3, ids 1-4. 1 and 2 pending; 3 ready and takes the last attempt; 4 is
+    # refused. The text of 2 does not come, so 2 is left. On the repeat the quota
+    # reads 0, but the attempt for 2 is spent and Telegram has the text.
+    def reply(client, msg_id, n):
+        if msg_id == 4:
+            return PremiumAccountRequiredError(None)
+        if msg_id == 3:
+            return ready("text 3", tid=3, trial_remains_num=0, trial_remains_until_date=1_900_000_000)
+        if msg_id == 2 and n >= 3:
+            return ready("text 2", tid=22)
+        return pending(10 + msg_id, "part")
+
+    async def reply_async(client, msg_id, n):
+        if msg_id == 1 and n == 1:
+            await client.push(11, "text 1")
+        return reply(client, msg_id, n)
+
+    client = FakeClient(reply_async, premium=False)
+    first = run_tool(monkeypatch, client, [1, 2, 3, 4])
+    assert first["remaining_message_ids"] == [2]
+    assert server._account_state(client)["trial_remains_num"] == 0
+
+    second = run_tool(monkeypatch, client, first["next_call"]["message_ids"])
+    assert by_id(second)[2]["text"] == "text 2"
+    assert second["complete"] is True
+    assert client.sent.count(2) == 3
 
 
 # ---------------------------------------------------------------------------

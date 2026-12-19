@@ -419,8 +419,32 @@ def _account_state(cl) -> dict:
             "trial_remains_until_date": None,
             "weekly_quota": None,
             "max_trial_duration_seconds": None,
+            # (chat, message_id) -> when a request for it last got an answer. The
+            # free attempt for such a recording is already spent: Telegram keeps
+            # the text, so asking again must not be cut off by the quota.
+            "requested": {},
         },
     )
+
+
+REQUESTED_TTL_SECONDS = 7 * 24 * 3600  # the free quota is weekly
+REQUESTED_MAX_ENTRIES = 5000
+
+
+def _remember_requested(cl, chat_key, message_id: int) -> None:
+    requested = _account_state(cl)["requested"]
+    now = _now()
+    requested.pop((chat_key, message_id), None)
+    requested[(chat_key, message_id)] = now
+    for key in [k for k, at in requested.items() if now - at > REQUESTED_TTL_SECONDS]:
+        del requested[key]
+    while len(requested) > REQUESTED_MAX_ENTRIES:
+        del requested[next(iter(requested))]
+
+
+def _was_requested(cl, chat_key, message_id: int) -> bool:
+    at = _account_state(cl)["requested"].get((chat_key, message_id))
+    return at is not None and _now() - at <= REQUESTED_TTL_SECONDS
 
 
 async def _get_is_premium(cl) -> bool:
@@ -645,8 +669,10 @@ class _TranscriptionRun:
     the call (``stop_reason``); what is already in flight is still waited for.
     """
 
-    def __init__(self, cl, peer, *, request_timeout: float, end: float) -> None:
+    def __init__(self, cl, peer, *, request_timeout: float, end: float, chat_key=None) -> None:
         self.cl = cl
+        self.chat_key = chat_key
+        self.awaiting_all: list[_Awaiting] = []
         self.peer = peer
         self.request_timeout = request_timeout
         self.end = end
@@ -742,6 +768,7 @@ class _TranscriptionRun:
                 getattr(result, "trial_remains_num", None),
                 getattr(result, "trial_remains_until_date", None),
             )
+            _remember_requested(self.cl, self.chat_key, msg.id)
             return result
 
     def _quota_hit(self) -> None:
@@ -769,7 +796,7 @@ class _TranscriptionRun:
             if self.stop_reason:
                 break
             msg = entry["msg"]
-            if self.quota_exhausted:
+            if self.quota_exhausted and not _was_requested(self.cl, self.chat_key, msg.id):
                 self._finish(msg, self._quota_item(msg))
                 continue
             try:
@@ -803,9 +830,15 @@ class _TranscriptionRun:
                     ),
                 )
 
+        self.awaiting_all.extend(awaiting)
         await self._wait_for_texts(awaiting)
         await self._ask_again(awaiting)
         self._settle(awaiting)
+
+    def settle_all(self) -> None:
+        """Look once more at every recording still pending: its text may have come
+        while a later round was running. Sends nothing."""
+        self._settle([item for item in self.awaiting_all if item.entry["message_id"] not in self.processed])
 
     def _arrived_id(self, item: _Awaiting):
         # The newest request's id first: after a repeated request the text can come
@@ -1090,7 +1123,14 @@ async def transcribe_voice_messages(
                 }
             )
 
-        entries, skipped_quota_entries = _split_entries_by_quota(entries, quota_remaining)
+        chat_key = getattr(entity, "id", entity)
+        # A recording already asked for has had its free attempt: the quota cut does
+        # not apply to it (Telegram keeps the text, a repeat costs nothing).
+        known = [e for e in entries if _was_requested(cl, chat_key, e["message_id"])]
+        fresh = [e for e in entries if not _was_requested(cl, chat_key, e["message_id"])]
+        allowed_fresh, skipped_quota_entries = _split_entries_by_quota(fresh, quota_remaining)
+        allowed_ids = {e["message_id"] for e in known} | {e["message_id"] for e in allowed_fresh}
+        entries = [e for e in entries if e["message_id"] in allowed_ids]
         for entry in skipped_quota_entries:
             items.append(
                 {
@@ -1106,13 +1146,14 @@ async def transcribe_voice_messages(
         # TranscribeAudioRequest goes through _call, which does not resolve a chat
         # to an input peer the way `cl(request)` does.
         peer = await cl.get_input_entity(entity)
-        run = _TranscriptionRun(cl, peer, request_timeout=request_timeout, end=end)
+        run = _TranscriptionRun(cl, peer, request_timeout=request_timeout, end=end, chat_key=chat_key)
         run.attach()
         try:
             for chunk in chunks:
                 if run.stop_reason:
                     break
                 await run.run_round(chunk)
+            run.settle_all()
         finally:
             run.detach()
 
@@ -1156,7 +1197,7 @@ async def transcribe_voice_messages(
                 else None
             ),
         }
-        if run.stop_reason:
+        if remaining_message_ids and run.stop_reason:
             response["stopped_reason"] = run.stop_reason
             if run.retry_at is not None:
                 response["retry_after"] = run.retry_after
