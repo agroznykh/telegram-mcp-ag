@@ -151,6 +151,38 @@ print(json.dumps({"answer": answer, "keys": keys()}))
     assert result["keys"] == []
 
 
+def test_one_account_auth_key_not_found_in_the_middle_does_not_delete_the_session():
+    # Telethon cannot tell a forgotten key from a temporary one (its docstring): not worth an erase (Р-24)
+    script = (
+        _PREAMBLE
+        + """
+from telethon.errors.common import AuthKeyNotFound
+boom["default"] = AuthKeyNotFound()
+answer = asyncio.run(tool("get_chats").fn())
+print(json.dumps({"answer": answer, "keys": keys(), "failure": connections.failure("default") is not None}))
+"""
+    )
+    result = _run(script, accounts=("",))
+    assert result["keys"] == ["TELEGRAM_SESSION_STRING"]
+    assert "уже удалили" not in result["answer"] and not result["failure"]
+
+
+def test_one_account_auth_key_not_found_on_connecting_is_transient_and_keeps_the_session():
+    script = (
+        _PREAMBLE
+        + """
+from telethon.errors.common import AuthKeyNotFound
+connect_error["default"] = AuthKeyNotFound()
+answer = asyncio.run(tool("get_chats").fn())
+f = connections.failure("default")
+print(json.dumps({"answer": answer, "keys": keys(), "kind": f.kind if f else None}))
+"""
+    )
+    result = _run(script, accounts=("",))
+    assert result["keys"] == ["TELEGRAM_SESSION_STRING"] and result["kind"] == "transient"
+    assert "уже удалили" not in result["answer"]
+
+
 @pytest.mark.parametrize("label", ["work", "personal"])
 def test_several_accounts_a_session_revoked_on_connecting_keeps_every_key(label):
     script = (

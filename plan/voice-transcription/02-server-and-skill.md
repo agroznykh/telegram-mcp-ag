@@ -681,3 +681,9 @@ grep -n "5c044a1\|eb98c004" pyproject.toml                         # тольк�
   (`git status` чист по `.claude/skills` после повторной сборки); `TranscribeAudioRequest` в `server.py` — только через
   `_send_transcribe_request`; пин — только новый SHA.
 - **Осталось:** итоговое ревью фазы, живая проверка (Р-17, «ок» владельца есть), PR в `main`, «Итог реализации», статус в `PLAN.md`.
+
+#### Доработка по итоговому ревью фазы (Р-24)
+
+- `AuthKeyNotFound` — временный сбой (сессия не стирается; в расшифровке `connection`); длительность 0 — неизвестна;
+  сторожа на `_get_floodgate_enabled`, `_floodgate`, `_FOLDER_UPDATES`, имена `runner`; `CHANGELOG.md` — строки про
+  истории, комментарии к постам и `download_story`; комментарий о пине в `pyproject.toml`. Обоснования — Р-24.

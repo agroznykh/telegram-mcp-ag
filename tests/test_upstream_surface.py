@@ -276,7 +276,7 @@ import json
 from telegram_mcp_ag import server, connections
 from telegram_mcp import folder_allowlist as folders
 names = ["_load_members", "_log_unreadable", "_generations", "_refreshing",
-         "_refresh_not_before", "refresh", "install", "is_configured", "allowed_chat_ids"]
+         "_refresh_not_before", "_FOLDER_UPDATES", "refresh", "install", "is_configured", "allowed_chat_ids"]
 print(json.dumps({
     "missing": [n for n in names if not hasattr(folders, n)],
     "wrapped": getattr(folders._load_members, "_ag_watched", False),

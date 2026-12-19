@@ -18,7 +18,7 @@ from typing import List, Optional, Union
 
 from telethon import events
 from telethon.errors import RPCError
-from telethon.errors.common import BadMessageError
+from telethon.errors.common import AuthKeyNotFound, BadMessageError
 from telethon.errors.rpcbaseerrors import ServerError, TimedOutError
 from telethon.errors.rpcerrorlist import (
     FloodPremiumWaitError,
@@ -646,7 +646,8 @@ def _message_media_duration(msg) -> Optional[float]:
     for attr in getattr(document, "attributes", []) or []:
         duration = getattr(attr, "duration", None)
         if duration is not None:
-            return float(duration)
+            # Clients write duration=0 when they could not read it: that is "unknown", not "short".
+            return float(duration) if duration > 0 else None
     return None
 
 
@@ -794,7 +795,7 @@ def _is_connection_failure(error: BaseException) -> bool:
     for "all the repeats failed" (``Request was unsuccessful N time(s)``): any other
     ``ValueError`` is a bug of ours or of an updated upstream.
     """
-    if isinstance(error, (ServerError, TimedOutError, BadMessageError)):
+    if isinstance(error, (ServerError, TimedOutError, BadMessageError, AuthKeyNotFound)):
         return True
     if isinstance(error, RPCError):
         # "Premium is currently unavailable": Telegram's own temporary trouble, not a

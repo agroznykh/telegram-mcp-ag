@@ -13,7 +13,7 @@ requires-python = ">=3.14"
 license = "Apache-2.0"
 authors = [{ name = "telegram-mcp-ag maintainers" }]
 dependencies = [
-  # v3.3.5 (2026-11-06). Moved from 0246df8 (v3.3.4, 2026-10-31).
+  # v3.5.35, pinned at eb98c004 (previous pins: v3.3.5, 0246df8).
   # Must stay git+https, not an archive URL: upstream's install_guard refuses to
   # start unless the installer recorded a git or file source. The installers read
   # the SHA from this line and install from a downloaded copy, so users need no git.

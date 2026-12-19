@@ -234,6 +234,9 @@ def test_guard_runtime_names_we_use_exist():
         "tool_time_left", "FLOOD_WAIT_ERRORS", "TRANSCRIBE_FLOODGATE_CATEGORY",
         "try_floodgate_budget_admission", "TelegramRateLimitedError", "_CURRENT_ACCOUNT",
         "_FLOOD_SEEN", "_TOOL_DEADLINE",
+        # accounts.py reads these under `except Exception`: a rename would turn the breaker
+        # trial hand-back into a silent no-op.
+        "_get_floodgate_enabled", "_floodgate",
     ):
         assert hasattr(runtime, name), name
     assert runtime.TRANSCRIBE_FLOODGATE_CATEGORY == "transcribe"
@@ -241,6 +244,13 @@ def test_guard_runtime_names_we_use_exist():
     assert FloodPremiumWaitError in runtime.FLOOD_WAIT_ERRORS
     assert not issubclass(FloodPremiumWaitError, FloodWaitError)
     assert runtime.tool_time_left() is None  # no deadline outside a tool call
+
+
+def test_guard_runner_names_we_use_exist():
+    from telegram_mcp import runner
+
+    for name in ("_session_locks", "_NotAuthorized", "SessionLockError", "_connect_authorized_client"):
+        assert hasattr(runner, name), name
 
 
 def _fill_transcribe_slots(label):
@@ -1210,6 +1220,7 @@ CONNECTION_ERRORS = [
     pytest.param(lambda: ServerError(None, "INTERNAL", 500), id="server-500"),
     pytest.param(lambda: TimedOutError(None, "Timeout", -503), id="timeout-503"),
     pytest.param(lambda: BadMessageError(None, 32), id="bad-message"),
+    pytest.param(lambda: AuthKeyNotFound(), id="auth-key-not-found"),
     pytest.param(lambda: asyncio.TimeoutError(), id="timeout-error"),
 ]
 
@@ -1261,8 +1272,9 @@ def test_kinds_of_a_lost_session():
     assert kind(UserDeactivatedBanError(None)) == connections.DEACTIVATED
     assert kind(AuthKeyUnregisteredError(None)) == connections.REVOKED
     assert kind(rpc_error("X")) is None
-    assert kind(AuthKeyNotFound()) == connections.REVOKED
-    assert server._connections._connect_error_kind(AuthKeyNotFound()) == connections.REVOKED
+    # Telethon: the key may be forgotten temporarily or for good, and it cannot be told which (Р-24)
+    assert kind(AuthKeyNotFound()) is None
+    assert server._connections._connect_error_kind(AuthKeyNotFound()) == connections.TRANSIENT
     assert kind(BadMessageError(None, 32)) is None  # a connection trouble, not a lost session
     # any other 401 is a session Telegram no longer accepts; the 2FA prompt is not
     from telethon.errors.rpcbaseerrors import UnauthorizedError
@@ -1534,6 +1546,28 @@ def test_premium_required_for_a_recording_of_unknown_duration_does_not_write_off
     answer = run_tool(monkeypatch, client, [1, 2, 3])
     assert "длиннее бесплатного предела" in by_id(answer)[2]["error"]
     assert client.sent == [1, 2, 3] and server._account_state(client)["trial_remains_num"] is None
+
+
+def test_premium_required_for_a_recording_with_zero_duration_is_unclear_not_the_quota(monkeypatch):
+    # clients write duration=0 when they could not read it: that is "unknown", not "short"
+    def reply(client, msg_id, n):
+        return PremiumAccountRequiredError(None) if msg_id == 2 else ready(f"text {msg_id}", tid=msg_id)
+
+    client = FakeClient(reply, premium=False)
+    _free(client)
+    long_message(client, 2, 0)
+    answer = run_tool(monkeypatch, client, [1, 2, 3])
+    assert "длиннее бесплатного предела" in by_id(answer)[2]["error"]
+    assert by_id(answer)[3]["text"] == "text 3"
+    assert client.sent == [1, 2, 3] and server._account_state(client)["trial_remains_num"] is None
+
+
+def test_a_recording_with_zero_duration_is_not_cut_before_the_request(monkeypatch):
+    client = FakeClient(lambda c, m, n: ready("x", tid=m), premium=False)
+    _free(client, limit=0.5)
+    long_message(client, 1, 0)
+    answer = run_tool(monkeypatch, client, [1])
+    assert client.sent == [1] and by_id(answer)[1]["text"] == "x"
 
 
 def test_premium_required_under_the_known_limit_is_the_quota(monkeypatch):

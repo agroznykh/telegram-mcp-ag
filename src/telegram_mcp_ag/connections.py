@@ -38,7 +38,6 @@ from telethon.errors.rpcerrorlist import (
     UserDeactivatedBanError,
     UserDeactivatedError,
 )
-from telethon.errors.common import AuthKeyNotFound
 from telethon.errors.rpcbaseerrors import UnauthorizedError
 
 from telegram_mcp_ag import config as _config
@@ -74,9 +73,10 @@ _REVOKED_ERRORS = (
     AuthKeyInvalidError,
     SessionExpiredError,
     AuthKeyPermEmptyError,
-    # Telethon's own error (not an RPC one) for a 404 "the server does not know this
-    # key": the key was revoked or never existed - the same as the errors above.
-    AuthKeyNotFound,
+    # Not AuthKeyNotFound (Telethon's own error for a 404 "the server does not know this
+    # key"): its docstring says the key may be forgotten temporarily or for good and it
+    # cannot be told which. Erasing the only session on a guess is irreversible, so it
+    # stays a transient failure (retry in 60 s).
 )
 
 # Label of the account the running call goes to (set by accounts.with_account).
@@ -254,7 +254,8 @@ def _forget_dead_session(label: str, kind: str) -> bool:
     Returns whether the session really was removed from config.env (a read-only
     file, or a session that lives in the client's own environment, leaves it).
     """
-    if not is_single() or kind in (WRONG_ACCOUNT, DEACTIVATED):
+    # Only a session that is certainly dead: a transient failure must never erase it.
+    if not is_single() or kind not in (REVOKED, DUPLICATE):
         return False
     try:
         return _config.clear_session(label=label)

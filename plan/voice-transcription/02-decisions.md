@@ -572,7 +572,7 @@ HALF_OPEN и кладёт ключ в `_probe_in_flight`. Наш `with_account` 
    считается неясным. Временный сбой чтения пределов (таймаут, ошибка связи, не-флуд `RPCError`) не
    запоминается дольше текущего вызова (прежние 2 минуты убраны); FloodWait — на срок флуда; ответ без нужных
    ключей — час, как было.
-4. **Ошибки сессии и связи.** `telethon.errors.common.AuthKeyNotFound` (сервер не знает ключ) — `REVOKED` в
+4. **Ошибки сессии и связи.** *(`AuthKeyNotFound` как `REVOKED` пересмотрено в Р-24: теперь это временный сбой.)* `telethon.errors.common.AuthKeyNotFound` (сервер не знает ключ) — `REVOKED` в
    `session_error_kind` (и потому в `_connect_error_kind` при подключении: тот же перелогин-текст);
    `BadMessageError` — сбой связи (остановка `connection`), а не «сбой в самом сервере».
 5. **«Квота» — по точному имени.** `PREMIUM_ACCOUNT_REQUIRED` (и класс `PremiumAccountRequiredError`) — единственное
@@ -581,3 +581,21 @@ HALF_OPEN и кладёт ключ в `_probe_in_flight`. Наш `with_account` 
    ошибка Telegram: приравнена к сбою связи (остановка `connection`, записи в `next_call`), отдельного текста
    не заведено: смысл «Telegram временно не отвечает» уже есть в `user_message`, а повтор позже —
    верное действие.
+
+## Р-24. Доработка по итоговому ревью фазы: что пересмотрено в Р-23
+
+Решения владельца от 19.12.2026.
+
+1. **`AuthKeyNotFound` — снова временный сбой (пересмотр Р-23 п. 4).** Docstring Telethon
+   (`telethon/errors/common.py`, класс `AuthKeyNotFound`): сервер мог забыть ключ «временно или навсегда», и
+   «невозможно узнать», что именно. При одном аккаунте `REVOKED` через `mark_lost` стирал
+   `TELEGRAM_SESSION_STRING` — необратимо, по догадке. Теперь `AuthKeyNotFound` не входит в `_REVOKED_ERRORS`:
+   `session_error_kind` отдаёт `None`, `_connect_error_kind` — `TRANSIENT` (повтор через 60 с, как до фазы),
+   сессия не стирается. В расшифровке это сбой связи (`_is_connection_failure`, `stopped_reason: "connection"`),
+   а не «сбой в самом сервере». «Прочий 401 → `REVOKED`» оставлен: в Telethon 1.45 нет 401, про который явно
+   известно, что он временный.
+2. **Длительность 0 — неизвестна.** Клиенты пишут `duration=0`, когда не смогли прочитать. `_message_media_duration`
+   отдаёт `None` для `duration <= 0`: и `_quota_certain`, и отсечка длинных записей получают неизвестную длительность
+   (отказ «нужен Premium» — неясный, квота не обнуляется; до запроса запись не отсекается).
+3. **Сторожа.** В тестах добавлены `runtime._get_floodgate_enabled`, `runtime._floodgate`,
+   `folder_allowlist._FOLDER_UPDATES` и имена `runner`, которыми пользуется `connections.py`.
