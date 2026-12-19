@@ -9,15 +9,23 @@ import pkgutil
 import shutil
 import sys
 import tempfile
+import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import List, Optional, Union
 
 from telethon import events
 from telethon.errors import RPCError
+from telethon.errors.common import BadMessageError
 from telethon.errors.rpcbaseerrors import ServerError, TimedOutError
-from telethon.errors.rpcerrorlist import PremiumAccountRequiredError, rpc_errors_dict
+from telethon.errors.rpcerrorlist import (
+    FloodPremiumWaitError,
+    FloodWaitError,
+    PremiumAccountRequiredError,
+    rpc_errors_dict,
+)
 from telethon.tl import functions, types
 
 from telegram_mcp_ag import config as _config
@@ -492,6 +500,42 @@ def _limits_unknown_for(cl, seconds: float) -> None:
     _account_state(cl)["limits_retry_at"] = _now() + seconds
 
 
+class _LimitsFlood(Exception):
+    """A FloodWait seen inside the sender, carried past Telethon's own handling of it."""
+
+    def __init__(self, error) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+async def _read_app_config(cl):
+    """``help.getAppConfig`` without sleeping through a FloodWait.
+
+    Telethon compares a FloodWait that comes back from the server with the *client's*
+    ``flood_sleep_threshold`` (upstream sets 60), not with the argument of ``_call``:
+    the argument only governs a flood cached earlier. So, as upstream's sender for
+    ``TranscribeAudioRequest`` does, the flood is caught inside a wrapped sender and
+    raised past ``_call``; it is written to Telethon's flood cache here, as ``_call``
+    would have done. The client's setting is left alone (R-18).
+    """
+    request = functions.help.GetAppConfigRequest(hash=0)
+
+    async def send(rpc, **kwargs):
+        try:
+            return await cl._sender.send(rpc, **kwargs)
+        except (FloodWaitError, FloodPremiumWaitError) as error:
+            raise _LimitsFlood(error) from None
+
+    try:
+        return await cl._call(SimpleNamespace(send=send), request, flood_sleep_threshold=0)
+    except _LimitsFlood as flood:
+        error = flood.error
+        cl._flood_waited_requests[request.CONSTRUCTOR_ID] = time.time() + error.seconds
+        if error.seconds == 0:  # Telethon does the same for FLOOD_WAIT_0 on test servers
+            error.seconds = 1
+        raise error from None
+
+
 async def _get_trial_limits(cl) -> tuple[Optional[int], Optional[int]]:
     """Return (weekly_quota, max_trial_duration_seconds) from help.getAppConfig.
 
@@ -499,9 +543,9 @@ async def _get_trial_limits(cl) -> tuple[Optional[int], Optional[int]]:
     free transcriptions per week, up to M seconds each" — global ceilings,
     not this account's remaining count.
 
-    A FloodWait is not slept through (threshold 0, as in upstream's sender, and
-    without touching the client's own setting): the limits are then unknown until
-    the flood is over. A failed or empty read is remembered for a while.
+    A FloodWait is not slept through (see ``_read_app_config``): the limits are then
+    unknown until the flood is over. A read without the keys is remembered for an
+    hour; a failed read (timeout, connection) only lasts for the call it happened in.
     """
     state = _account_state(cl)
     if state["weekly_quota"] is not None or state["max_trial_duration_seconds"] is not None:
@@ -511,13 +555,15 @@ async def _get_trial_limits(cl) -> tuple[Optional[int], Optional[int]]:
         return None, None
 
     try:
-        result = await cl._call(
-            cl._sender, functions.help.GetAppConfigRequest(hash=0), flood_sleep_threshold=0
-        )
+        result = await _read_app_config(cl)
     except RPCError as error:
         _reraise_session_error(error)
         seconds = getattr(error, "seconds", None)
-        _limits_unknown_for(cl, float(seconds) if seconds else LIMITS_RETRY_SECONDS)
+        if isinstance(error, (FloodWaitError, FloodPremiumWaitError)):
+            # A flood is remembered for as long as Telegram says it lasts.
+            _limits_unknown_for(cl, float(seconds) if seconds else LIMITS_RETRY_SECONDS)
+        # Any other failure (Telegram's trouble, the connection) is only unknown for
+        # this call: remembering it would refuse nothing but also never look again.
         return None, None
     config = getattr(result, "config", None)
     for entry in getattr(config, "value", None) or []:
@@ -734,6 +780,13 @@ def _telegram_error_code(error: BaseException) -> str:
     return code[:64] or type(error).__name__
 
 
+# Telegram's names for "try later" that are not 5xx: treated like a connection failure.
+TRANSIENT_RPC_NAMES = frozenset({"PREMIUM_CURRENTLY_UNAVAILABLE"})
+# The one name Telegram gives for "no free transcription for you" (quota spent, or
+# the recording is longer than the free limit): everything else with "PREMIUM" in it is not it.
+QUOTA_RPC_NAMES = frozenset({"PREMIUM_ACCOUNT_REQUIRED"})
+
+
 def _is_connection_failure(error: BaseException) -> bool:
     """The connection to Telegram failed, or Telegram itself is having trouble: try again later.
 
@@ -741,11 +794,15 @@ def _is_connection_failure(error: BaseException) -> bool:
     for "all the repeats failed" (``Request was unsuccessful N time(s)``): any other
     ``ValueError`` is a bug of ours or of an updated upstream.
     """
-    if isinstance(error, (ServerError, TimedOutError)):
+    if isinstance(error, (ServerError, TimedOutError, BadMessageError)):
         return True
     if isinstance(error, RPCError):
-        return False
-    if isinstance(error, (ConnectionError, OSError, asyncio.TimeoutError, TimeoutError)):
+        # "Premium is currently unavailable": Telegram's own temporary trouble, not a
+        # verdict on the recording and not an empty quota.
+        return _telegram_error_code(error) in TRANSIENT_RPC_NAMES
+    # (``TimeoutError`` is an ``OSError``: an expired request timeout is classified
+    # in ``_send``, where it is known which timeout it was.)
+    if isinstance(error, (ConnectionError, OSError)):
         return True
     return isinstance(error, ValueError) and str(error).startswith("Request was unsuccessful")
 
@@ -775,9 +832,21 @@ def _recording_error_text(error: BaseException) -> str:
 
 
 def _is_quota_error(error: BaseException) -> bool:
+    """Telegram's "Premium required" for a transcription: quota spent or recording too long.
+
+    By the exact name (``QUOTA_RPC_NAMES``), not by "PREMIUM" in it:
+    ``PREMIUM_CURRENTLY_UNAVAILABLE`` is a temporary failure on Telegram's side.
+    """
     return isinstance(error, PremiumAccountRequiredError) or (
-        isinstance(error, RPCError)
-        and ("PREMIUM" in _telegram_error_code(error) or _runtime.is_premium_rpc_error(error))
+        isinstance(error, RPCError) and _telegram_error_code(error) in QUOTA_RPC_NAMES
+    )
+
+
+def _quota_unclear_text() -> str:
+    return (
+        "Telegram отказал: запись могла оказаться длиннее бесплатного предела, или кончилась "
+        "недельная квота. Telegram Premium снимает оба ограничения. "
+        f"{_audio_advice()}"
     )
 
 
@@ -785,10 +854,6 @@ def _reraise_session_error(error: BaseException) -> None:
     """A dead session is not this recording's trouble: it goes up to the call's own handler."""
     if _connections.session_error_kind(error) is not None:
         raise error
-
-
-class _RequestTimedOut(Exception):
-    """One request did not get an answer within ``request_timeout``."""
 
 
 class _Awaiting:
@@ -823,8 +888,13 @@ class _TranscriptionRun:
     the call (``stop_reason``); what is already in flight is still waited for.
     """
 
-    def __init__(self, cl, peer, *, request_timeout: float, end: float, chat_key=None) -> None:
+    def __init__(
+        self, cl, peer, *, request_timeout: float, end: float, chat_key=None, trial_limit=None
+    ) -> None:
         self.cl = cl
+        # The free account's length limit, when known: only with it can a "Premium
+        # required" answer be told to be an empty quota (see ``_quota_certain``).
+        self.trial_limit = trial_limit
         self.chat_key = chat_key
         self.awaiting_all: list[_Awaiting] = []
         self.peer = peer
@@ -885,8 +955,9 @@ class _TranscriptionRun:
     async def _send(self, msg) -> Optional[object]:
         """Send one request. ``None`` means sending is over for this call (``stop_reason`` set).
 
-        Raises ``_RequestTimedOut`` and whatever else Telegram answered with (the
-        caller decides what that means for the one recording).
+        Raises whatever Telegram answered with (the caller decides what that means
+        for the one recording). A request that got no answer within ``request_timeout``
+        is a stop with ``connection``: a dropped connection often looks exactly so.
         """
         request = functions.messages.TranscribeAudioRequest(peer=self.peer, msg_id=msg.id)
         patience = min(self.request_timeout, 10.0)
@@ -905,7 +976,8 @@ class _TranscriptionRun:
                     # The call's own time ran out, not the request's patience.
                     self._stop("time_budget")
                     return None
-                raise _RequestTimedOut() from None
+                self._stop("connection")
+                return None
             except _runtime.TelegramRateLimitedError as error:
                 # Local: nothing went to Telegram, so nothing to hand to the floodgate.
                 wait = float(error.retry_after_sec)
@@ -941,6 +1013,15 @@ class _TranscriptionRun:
         _account_state(self.cl)["trial_remains_num"] = 0
         self.quota_exhausted = True
 
+    def _quota_certain(self, msg) -> bool:
+        """Whether "Premium required" for this recording can only mean the quota is spent.
+
+        Telegram answers a too-long recording with the same error. So it is the quota
+        only when the limit is known and the recording is known to fit under it.
+        """
+        duration = _message_media_duration(msg)
+        return self.trial_limit is not None and duration is not None and duration <= self.trial_limit
+
     def _quota_item(self, msg) -> dict:
         return {
             **_message_head(msg),
@@ -964,15 +1045,6 @@ class _TranscriptionRun:
                 continue
             try:
                 result = await self._send(msg)
-            except _RequestTimedOut:
-                self._finish(
-                    msg,
-                    {
-                        **_message_head(msg),
-                        "error": f"Telegram transcription request timed out after {self.request_timeout:.0f}s.",
-                    },
-                )
-                continue
             except Exception as error:
                 # Whatever Telegram answered for this one recording, the others and
                 # everything already paid for stay. A dead session and a cancelled
@@ -980,9 +1052,13 @@ class _TranscriptionRun:
                 # here (``_send`` stops the run). What is left is our own bug: it is
                 # logged with its traceback and costs this recording, not the batch.
                 _reraise_session_error(error)
-                if _is_quota_error(error):
+                if _is_quota_error(error) and self._quota_certain(msg):
                     self._quota_hit()
                     self._finish(msg, self._quota_item(msg))
+                elif _is_quota_error(error):
+                    # Quota or too long: not knowable. This recording gets the refusal;
+                    # the quota is not written off, the rest go on.
+                    self._finish(msg, {**_message_head(msg), "error": _quota_unclear_text()})
                 else:
                     if not isinstance(error, RPCError):
                         _log_unexpected("transcribe_voice_messages", error)
@@ -1051,13 +1127,14 @@ class _TranscriptionRun:
             msg = item.entry["msg"]
             try:
                 result = await self._send(msg)
-            except _RequestTimedOut:
-                continue
             except Exception as error:
                 _reraise_session_error(error)
                 if _is_quota_error(error):
-                    self._quota_hit()
-                    return
+                    if self._quota_certain(msg):
+                        self._quota_hit()
+                        return
+                    item.error = _quota_unclear_text()
+                    continue
                 # The first request went out and its text may still come: only a
                 # refusal that names this recording ends it. (A connection failure
                 # stops the run inside ``_send``; our own bug is logged, the
@@ -1159,12 +1236,10 @@ async def _free_duration_limit(cl, entries: list[dict], left: float) -> Optional
     try:
         return (await asyncio.wait_for(_get_trial_limits(cl), timeout=timeout))[1]
     except asyncio.TimeoutError:
-        _limits_unknown_for(cl, LIMITS_RETRY_SECONDS)
-        return None
+        return None  # unknown for this call only: a slow read is not remembered
     except Exception as error:
         # Not knowing the limit is no reason to refuse; a dead session is.
         _reraise_session_error(error)
-        _limits_unknown_for(cl, LIMITS_RETRY_SECONDS)
         return None
 
 
@@ -1235,7 +1310,6 @@ async def check_transcription_access(account: str = None) -> str:
                 _get_trial_limits(cl), timeout=10.0
             )
         except asyncio.TimeoutError:
-            _limits_unknown_for(cl, LIMITS_RETRY_SECONDS)
             weekly_quota = max_trial_duration_seconds = None
 
         result = {
@@ -1419,6 +1493,7 @@ async def transcribe_voice_messages(
                 is_premium = True
                 quota_remaining = None
                 too_long = []
+                limit = None  # a Premium account has no free limit
         if too_long:
             fresh = [e for e in fresh if e not in too_long]
             for entry in too_long:
@@ -1451,7 +1526,9 @@ async def transcribe_voice_messages(
         # TranscribeAudioRequest goes through _call, which does not resolve a chat
         # to an input peer the way `cl(request)` does.
         peer = await cl.get_input_entity(entity)
-        run = _TranscriptionRun(cl, peer, request_timeout=request_timeout, end=end, chat_key=chat_key)
+        run = _TranscriptionRun(
+            cl, peer, request_timeout=request_timeout, end=end, chat_key=chat_key, trial_limit=limit
+        )
         run.attach()
         try:
             for chunk in chunks:

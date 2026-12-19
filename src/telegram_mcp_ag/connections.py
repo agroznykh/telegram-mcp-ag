@@ -38,6 +38,7 @@ from telethon.errors.rpcerrorlist import (
     UserDeactivatedBanError,
     UserDeactivatedError,
 )
+from telethon.errors.common import AuthKeyNotFound
 from telethon.errors.rpcbaseerrors import UnauthorizedError
 
 from telegram_mcp_ag import config as _config
@@ -73,6 +74,9 @@ _REVOKED_ERRORS = (
     AuthKeyInvalidError,
     SessionExpiredError,
     AuthKeyPermEmptyError,
+    # Telethon's own error (not an RPC one) for a 404 "the server does not know this
+    # key": the key was revoked or never existed - the same as the errors above.
+    AuthKeyNotFound,
 )
 
 # Label of the account the running call goes to (set by accounts.with_account).
