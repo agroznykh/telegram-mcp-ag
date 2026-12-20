@@ -30,7 +30,11 @@ def _fresh_quota():
 
 
 def _age(path: Path, seconds: float) -> None:
-    os.utime(path, (NOW - seconds, NOW - seconds), follow_symlinks=False)
+    times = (NOW - seconds, NOW - seconds)
+    if os.utime in os.supports_follow_symlinks:
+        os.utime(path, times, follow_symlinks=False)
+    else:  # Windows: no lstat-style utime; a link's own time is not settable there
+        os.utime(path, times)
 
 
 def _slot(root: Path, name: str, size: int, age: float, sub: str = "uploads") -> Path:
