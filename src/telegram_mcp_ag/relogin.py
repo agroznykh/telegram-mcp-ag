@@ -31,6 +31,20 @@ CMD_WINDOWS = (
 )
 
 
+# The server mode (HTTP): the client is remote and the chat cannot log in, so the
+# way back is the same command on the machine the server runs on, then a restart
+# of the service. The texts of the stdio mode are not touched.
+RESTART_SERVICE = "перезапустите службу сервера (процесс telegram-mcp-ag на той машине)"
+
+
+def server_mode_instructions(account=None) -> str:
+    """Re-login in the server mode: the command, on the machine of the server, then a restart."""
+    return (
+        "Вход в чате в серверном режиме недоступен: войдите заново в терминале машины, "
+        f"где запущен сервер, а после входа {RESTART_SERVICE}. {instructions(account)}"
+    )
+
+
 def _with_account(account):
     """Canonical, checked label for the command line, or ``None``.
 
