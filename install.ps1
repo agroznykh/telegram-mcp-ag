@@ -1371,7 +1371,7 @@ function Install-ClaudeSkill {
 
     $dest = Join-Path $SkillsRoot $Name
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    $url = "https://raw.githubusercontent.com/agroznykh/telegram-mcp-ag/$RepoRef/.claude/skills/$Name/SKILL.md"
+    $url = "https://raw.githubusercontent.com/agroznykh/telegram-mcp-ag/$RepoRef/skills/$Name/SKILL.md"
     try {
         Invoke-WebRequest -Uri $url -OutFile (Join-Path $dest 'SKILL.md') -ErrorAction Stop
         Write-Ok "Скилл $Name установлен ($dest)."
@@ -1392,7 +1392,7 @@ function Install-ClaudeSkillZip {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification = 'Internal installer helper, not a public cmdlet.')]
     param()
 
-    $base = "https://raw.githubusercontent.com/agroznykh/telegram-mcp-ag/$RepoRef/.claude/skills"
+    $base = "https://raw.githubusercontent.com/agroznykh/telegram-mcp-ag/$RepoRef/skills"
     $name = 'telegram-digest-skill.zip'
     try {
         $skillMd = Invoke-RestMethod -Uri "$base/telegram-digest/SKILL.md" -ErrorAction Stop

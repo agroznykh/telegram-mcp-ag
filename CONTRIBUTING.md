@@ -20,7 +20,7 @@ git config core.hooksPath .githooks
 
 ## Скилл `telegram-digest` для Claude Desktop
 
-`.claude/skills/telegram-digest-skill-<версия>.zip` — закоммиченный (не
+`skills/telegram-digest-skill-<версия>.zip` — закоммиченный (не
 игнорируемый) готовый архив: то, что claude.ai ждёт в диалоге «Upload a skill»
 (папка `telegram-digest/` с `SKILL.md` внутри), собранное заранее, чтобы
 установщикам не нужно было архивировать что-либо на лету или полагаться на
@@ -29,12 +29,12 @@ git config core.hooksPath .githooks
 прямо в Загрузки под тем же именем. Версия в имени — `metadata.version` из
 `SKILL.md`.
 
-После правки `.claude/skills/telegram-digest/SKILL.md` поднимите в нём
+После правки `skills/telegram-digest/SKILL.md` поднимите в нём
 `metadata.version` и пересоберите архив — скрипт назовёт его по новой версии
 и удалит архив прежней:
 
 ```bash
-python3 .claude/skills/build_zip.py
+python3 skills/build_zip.py
 ```
 
 `tests/test_skill_zip.py` сравнивает содержимое zip с текущим `SKILL.md` и
