@@ -274,6 +274,9 @@ if _LOGIN_MODE:
 def _relogin_user_message(error: BaseException) -> Optional[str]:
     kind = _connections.session_error_kind(error)
     if kind is None:
+        if isinstance(error, AuthKeyNotFound):
+            # Transient, nothing is marked or erased; the answer only says what to do if it stays.
+            return _connections.forgotten_key_text(_connections.label_for_call())
         return None
     label = _connections.label_for_call()
     if label is None:

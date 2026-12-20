@@ -38,6 +38,7 @@ from telethon.errors.rpcerrorlist import (
     UserDeactivatedBanError,
     UserDeactivatedError,
 )
+from telethon.errors.common import AuthKeyNotFound
 from telethon.errors.rpcbaseerrors import UnauthorizedError
 
 from telegram_mcp_ag import config as _config
@@ -237,9 +238,36 @@ def lost_text(label: str, kind: str, deleted: bool = False) -> str:
     )
 
 
+def forgotten_key_text(label: Optional[str]) -> str:
+    """Telegram did not recognise the session key (``AuthKeyNotFound``).
+
+    Telethon cannot tell a temporary loss from a permanent one, so nothing is
+    erased and the kind stays transient; the user gets the way out in case it
+    does not pass. ``label`` is ``None`` when it is unknown whose session it is.
+    """
+    if label is None:
+        return (
+            "Telegram не узнал сессию одного из аккаунтов. Повторите запрос чуть позже; "
+            "если повторяется — войдите заново в этот аккаунт (вызовите инструмент чтения "
+            "по каждому аккаунту с параметром account — тот, что не узнан, назовёт себя). "
+            f"Команда входа заново: {_relogin.instructions()}"
+        )
+    try:
+        command = _relogin.instructions(label)
+    except _config.ConfigError:
+        command = _relogin.instructions()
+    return (
+        f"Telegram не узнал сессию аккаунта `{_quoted(label)}`. Повторите запрос чуть позже; "
+        f"если повторяется — войдите заново. После входа {_relogin.RESTART_CLIENT}. "
+        f"Войти заново в этот аккаунт: {command}"
+    )
+
+
 def unavailable_text(label: str, state: Failure) -> str:
     if state.final:
         return lost_text(label, state.kind, state.deleted)
+    if isinstance(state.error, AuthKeyNotFound):
+        return forgotten_key_text(label)
     return (
         f"Аккаунт `{_quoted(label)}` не подключился: не удалось связаться с Telegram. "
         "Повторите запрос чуть позже."

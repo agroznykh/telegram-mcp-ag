@@ -165,6 +165,9 @@ print(json.dumps({"answer": answer, "keys": keys(), "failure": connections.failu
     result = _run(script, accounts=("",))
     assert result["keys"] == ["TELEGRAM_SESSION_STRING"]
     assert "уже удалили" not in result["answer"] and not result["failure"]
+    assert "Telegram не узнал сессию" in result["answer"] and "чуть позже" in result["answer"]
+    assert "--relogin" in result["answer"] or "-Relogin" in result["answer"]
+    assert "An error occurred" not in result["answer"]
 
 
 def test_one_account_auth_key_not_found_on_connecting_is_transient_and_keeps_the_session():
@@ -181,6 +184,50 @@ print(json.dumps({"answer": answer, "keys": keys(), "kind": f.kind if f else Non
     result = _run(script, accounts=("",))
     assert result["keys"] == ["TELEGRAM_SESSION_STRING"] and result["kind"] == "transient"
     assert "уже удалили" not in result["answer"]
+    assert "Telegram не узнал сессию" in result["answer"] and "чуть позже" in result["answer"]
+    assert "--relogin" in result["answer"] or "-Relogin" in result["answer"]
+
+
+_NOT_DEAD = {
+    "ConnectionError": 'ConnectionError("no route")',
+    "OSError": 'OSError("network down")',
+    "SessionLockError": 'runner.SessionLockError("busy")',
+}
+
+
+@pytest.mark.parametrize("name", list(_NOT_DEAD))
+def test_one_account_a_failure_to_connect_that_is_not_a_dead_session_keeps_the_session(name):
+    # Until 0.10.0 (since 0.6.0) any connect failure erased the only session, a network one too.
+    script = (
+        _PREAMBLE
+        + f"""
+connect_error["default"] = {_NOT_DEAD[name]}
+answer = asyncio.run(tool("get_chats").fn())
+f = connections.failure("default")
+print(json.dumps({{"answer": answer, "keys": keys(), "kind": f.kind if f else None, "deleted": f.deleted if f else None}}))
+"""
+    )
+    result = _run(script, accounts=("",))
+    assert result["keys"] == ["TELEGRAM_SESSION_STRING"]
+    assert result["kind"] == "transient" and result["deleted"] is False
+
+
+def test_one_account_the_session_is_erased_only_for_revoked_and_duplicate():
+    script = (
+        _PREAMBLE
+        + """
+out = {}
+for kind in (connections.REVOKED, connections.DUPLICATE, connections.WRONG_ACCOUNT,
+             connections.DEACTIVATED, connections.TRANSIENT):
+    out[kind] = connections._forget_dead_session("default", kind)
+    # restore for the next one
+    config_path.write_text("TELEGRAM_API_ID=1\\nTELEGRAM_API_HASH=h\\nTELEGRAM_SESSION_STRING=" + os.environ["TELEGRAM_SESSION_STRING"] + "\\n")
+print(json.dumps(out))
+"""
+    )
+    result = _run(script, accounts=("",))
+    assert result == {"revoked": True, "duplicate": True, "wrong_account": False,
+                      "deactivated": False, "transient": False}
 
 
 @pytest.mark.parametrize("label", ["work", "personal"])

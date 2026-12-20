@@ -599,3 +599,18 @@ HALF_OPEN и кладёт ключ в `_probe_in_flight`. Наш `with_account` 
    (отказ «нужен Premium» — неясный, квота не обнуляется; до запроса запись не отсекается).
 3. **Сторожа.** В тестах добавлены `runtime._get_floodgate_enabled`, `runtime._floodgate`,
    `folder_allowlist._FOLDER_UPDATES` и имена `runner`, которыми пользуется `connections.py`.
+
+4. **Текст для `AuthKeyNotFound` (доработка по ревью `13d55d6`).** После п. 1 пользователь видел либо
+   «An error occurred (code: …)» апстрима (ошибка посреди вызова: `session_error_kind` → `None`), либо
+   «повторите позже» без команды (при подключении) — тупик, если Telegram забыл ключ навсегда. Нового «вида» не
+   заведено (вид остаётся `TRANSIENT`, повтор через 60 с, сессия не стирается): текст — отдельная ветка по типу
+   исключения, `connections.forgotten_key_text(label)` — «Telegram не узнал сессию этого аккаунта. Повторите
+   запрос чуть позже; если повторяется — войдите заново» + `relogin.instructions(label)` последним словом.
+   Подставляется в `server._relogin_user_message` (посреди вызова, без `mark_lost`) и в
+   `connections.unavailable_text` (`state.error` — `AuthKeyNotFound`). В расшифровке по-прежнему
+   `stopped_reason: "connection"`.
+5. **Исправленный дефект стирания (с v0.6.0, коммит `8526e4b`).** При одном аккаунте `_forget_dead_session`
+   стирал сессию при любом виде, кроме `WRONG_ACCOUNT`/`DEACTIVATED`, то есть и при сетевом сбое подключения
+   (`ConnectionError`, `OSError`) и `runner.SessionLockError`. Теперь стирание — только `REVOKED` и `DUPLICATE`.
+   Тесты: три сбоя подключения (сессия на месте, вид `transient`) и параметризация «стирается ровно при двух
+   видах»; на коде до `13d55d6` они падают.
