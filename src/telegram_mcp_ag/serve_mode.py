@@ -126,6 +126,28 @@ def drop_default_download_root(default_root) -> None:
         del os.environ["TELEGRAM_ALLOWED_ROOTS"]
 
 
+EVENT_LOG_ENV = "TELEGRAM_EVENT_LOG_SIZE"
+
+
+def events_off_by_default(environ=None) -> bool:
+    """MCP events and webhook subscriptions are off in the server mode unless asked for.
+
+    Upstream turns them on whenever ``TELEGRAM_EVENT_LOG_SIZE`` is not set
+    (default 2000) and 0 turns them off, independently of ``TELEGRAM_EXPOSED_TOOLS``.
+    Not set or blank (invariant 7) or not a non-negative number -> 0. A number the
+    operator wrote is kept. Returns whether the value was forced to 0.
+    """
+    env = os.environ if environ is None else environ
+    raw = (env.get(EVENT_LOG_ENV) or "").strip()
+    try:
+        if raw and int(raw) >= 0:
+            return False
+    except ValueError:
+        pass
+    env[EVENT_LOG_ENV] = "0"
+    return True
+
+
 def check_or_exit(argv, has_session: bool, cleanup=None) -> str:
     """Resolve the transport, refuse a start that is not safe, and return the transport.
 

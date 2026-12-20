@@ -1,6 +1,8 @@
 """Telegram MCP launcher with safe, read-only voice transcription tools."""
 
+import argparse
 import asyncio
+import functools
 import importlib
 import json
 import math
@@ -31,6 +33,7 @@ from telethon.tl import functions, types
 from telegram_mcp_ag import config as _config
 from telegram_mcp_ag import relogin as _relogin
 from telegram_mcp_ag import serve_mode as _serve_mode
+from telegram_mcp_ag import server_files as _server_files
 
 # Login-only mode: credentials are there but no session is. Rather than dying
 # and sending the user to the terminal, the server comes up with only the QR
@@ -363,10 +366,16 @@ _HIDDEN_UPSTREAM_TOOLS = frozenset(
 )
 
 
+# Hidden only in the HTTP mode. send_local_document sends a file from the server's
+# own disk: upstream needs a loopback caller (no proxy) and an operator grant file,
+# so a remote client can never use it. Over stdio it stays as upstream has it.
+_HTTP_HIDDEN_UPSTREAM_TOOLS = frozenset({"send_local_document"})
+
+
 def _hidden_upstream_tools() -> frozenset:
     """The tools we do not serve in the current transport (read at call time)."""
     if _serve_mode.is_http():
-        return _HIDDEN_UPSTREAM_TOOLS - {"prepare_upload"}
+        return (_HIDDEN_UPSTREAM_TOOLS - {"prepare_upload"}) | _HTTP_HIDDEN_UPSTREAM_TOOLS
     return _HIDDEN_UPSTREAM_TOOLS
 
 
@@ -1733,6 +1742,85 @@ def _drop_unusable_allowed_roots() -> None:
         os.environ.pop("TELEGRAM_ALLOWED_ROOTS", None)
 
 
+def _raw_allowed_roots(argv) -> list:
+    """The folders for files the way upstream collects them: positional arguments, then the variable."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("allowed_roots", nargs="*")
+    parser.add_argument("--transport")
+    parser.add_argument("--host")
+    parser.add_argument("--port")
+    parsed, _unknown = parser.parse_known_args(list(argv or []))
+    raw = list(parsed.allowed_roots)
+    raw.extend(_runtime._parse_allowed_roots_env(os.environ.get("TELEGRAM_ALLOWED_ROOTS", "")))
+    return raw
+
+
+def _first_server_folder() -> Optional[Path]:
+    roots = _runtime.SERVER_ALLOWED_ROOTS
+    return roots[0] if roots else None
+
+
+def _download_subdir() -> str:
+    return (os.environ.get("TELEGRAM_DOWNLOAD_SUBDIR") or _runtime.DEFAULT_DOWNLOAD_SUBDIR or "").strip()
+
+
+def _limit_prepare_upload() -> None:
+    """HTTP: refuse a new upload link when the uploads folder is full (see server_files)."""
+    tool = mcp._tool_manager._tools.get("prepare_upload")
+    if tool is None:
+        return
+    original = tool.fn
+
+    @functools.wraps(original)
+    async def limited(filename: str) -> str:
+        problem = _server_files.upload_quota_problem(_first_server_folder())
+        if problem:
+            return problem
+        result = await original(filename)
+        if isinstance(result, str) and result.startswith("{"):
+            _server_files.note_slot_issued()
+        return result
+
+    tool.fn = limited
+
+
+def _run_cleanup_with_server() -> None:
+    """HTTP: one background sweep that lives exactly as long as the server's own run."""
+    original = _runner._serve
+
+    async def serve(transport: str) -> None:
+        task = None
+        if transport == "http":
+            task = asyncio.create_task(
+                _server_files.cleanup_loop(_first_server_folder, _download_subdir)
+            )
+        try:
+            await original(transport)
+        finally:
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    _runner._serve = serve
+
+
+def _prepare_http_files_and_events() -> None:
+    """Everything the HTTP mode adds on top of upstream's (see server_files, serve_mode)."""
+    problem = _server_files.roots_problem(
+        _raw_allowed_roots(sys.argv[1:]), Path.home(), _config.CONFIG_DIR
+    )
+    if problem:
+        print(f"telegram-mcp-ag: {problem}", file=sys.stderr)
+        sys.exit(1)
+    if _serve_mode.events_off_by_default():
+        # Upstream read the variable when it was imported, i.e. before the mode was known.
+        from telegram_mcp.tools import events as _upstream_events
+
+        _upstream_events._EVENT_LOG_SIZE = 0
+    _limit_prepare_upload()
+    _run_cleanup_with_server()
+
+
 def main() -> None:
     """Start the upstream server (stdio, or HTTP in the server mode) after registering our tools."""
     # Before anything else: the server mode must not start without a key or a session.
@@ -1744,6 +1832,8 @@ def main() -> None:
     if _serve_mode.is_http():
         _serve_mode.drop_default_download_root(_config.default_download_root())
     _drop_unusable_allowed_roots()
+    if _serve_mode.is_http():
+        _prepare_http_files_and_events()
     if not _LOGIN_MODE:
         _runner.main()
         return
