@@ -43,6 +43,7 @@ from telethon.errors.rpcbaseerrors import UnauthorizedError
 
 from telegram_mcp_ag import config as _config
 from telegram_mcp_ag import relogin as _relogin
+from telegram_mcp_ag import serve_mode as _serve_mode
 
 # How long a call waits for the connection. Well below upstream's 55 s limit on a
 # whole tool call (TELEGRAM_TOOL_TIMEOUT_SECONDS): the lock wait (up to 20 s) and
@@ -208,6 +209,18 @@ _CAUSE = {
 }
 
 
+def _server_mode_lost_text(label: str, kind: str) -> str:
+    """Server mode (HTTP): log in again on the machine of the server, then restart the service."""
+    try:
+        command = _relogin.server_mode_instructions(label)
+    except _config.ConfigError:
+        command = _relogin.server_mode_instructions()
+    others = " Сессии остальных аккаунтов не тронуты." if len(_runtime.clients) > 1 else ""
+    return (
+        f"Сессия Telegram для аккаунта `{_quoted(label)}` {_CAUSE[kind]}.{others} {command}"
+    )
+
+
 def lost_text(label: str, kind: str, deleted: bool = False) -> str:
     """What to answer when the session of ``label`` is gone for good (``kind`` is not transient).
 
@@ -217,6 +230,8 @@ def lost_text(label: str, kind: str, deleted: bool = False) -> str:
     about files, and other sessions are not touched. The command comes last, with
     no punctuation after it: the label is its final word and may be copied.
     """
+    if _serve_mode.is_http() and kind != DEACTIVATED:
+        return _server_mode_lost_text(label, kind)
     if deleted:
         return _single_text()
     if kind == DEACTIVATED:
@@ -245,7 +260,14 @@ def forgotten_key_text(label: Optional[str]) -> str:
     erased and the kind stays transient; the user gets the way out in case it
     does not pass. ``label`` is ``None`` when it is unknown whose session it is.
     """
+    http = _serve_mode.is_http()
     if label is None:
+        if http:
+            return (
+                "Telegram не узнал сессию одного из аккаунтов. Повторите запрос чуть позже; "
+                "если повторяется — вызовите инструмент чтения по каждому аккаунту (параметр "
+                f"account), тот, что не узнан, назовёт себя. {_relogin.server_mode_instructions()}"
+            )
         return (
             "Telegram не узнал сессию одного из аккаунтов. Повторите запрос чуть позже; "
             "если повторяется — войдите заново в этот аккаунт (вызовите инструмент чтения "
@@ -256,6 +278,15 @@ def forgotten_key_text(label: Optional[str]) -> str:
         command = _relogin.instructions(label)
     except _config.ConfigError:
         command = _relogin.instructions()
+    if http:
+        try:
+            server_command = _relogin.server_mode_instructions(label)
+        except _config.ConfigError:
+            server_command = _relogin.server_mode_instructions()
+        return (
+            f"Telegram не узнал сессию аккаунта `{_quoted(label)}`. Повторите запрос чуть "
+            f"позже; если повторяется — войдите заново. {server_command}"
+        )
     return (
         f"Telegram не узнал сессию аккаунта `{_quoted(label)}`. Повторите запрос чуть позже; "
         f"если повторяется — войдите заново. После входа {_relogin.RESTART_CLIENT}. "

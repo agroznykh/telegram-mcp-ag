@@ -1,0 +1,326 @@
+"""Server mode (HTTP): what must hold before the server starts, and what it answers.
+
+Every check runs in a fresh interpreter with made-up credentials and sessions
+(importing the server registers tools on a process-wide MCP instance). Nothing
+touches the network: Telegram's connect is replaced by a stand-in that fails the
+test, and upstream's ``runner.main`` is replaced by a marker.
+"""
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+from telethon.crypto import AuthKey
+from telethon.sessions import StringSession
+
+# A made-up key: long enough, printable ASCII. Must never show up in any output.
+GOOD_KEY = "k" * 8 + "Zq9" * 10 + "test-only-not-a-secret"
+
+
+def _session() -> str:
+    session = StringSession()
+    session.set_dc(2, "149.154.167.51", 443)
+    session.auth_key = AuthKey(data=os.urandom(256))
+    return session.save()
+
+
+def _env(tmp_path, session: bool = True, **extra: str) -> dict:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TELEGRAM_", "MCP_"))
+    }
+    env.update(
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        TELEGRAM_API_ID="1",
+        TELEGRAM_API_HASH="test-hash",
+    )
+    if session:
+        env["TELEGRAM_SESSION_STRING"] = _session()
+    env.update(extra)
+    return env
+
+
+def _run(script: str, env: dict, *argv: str):
+    return subprocess.run(
+        [sys.executable, "-c", script, *argv],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+_START = """
+import sys
+import telethon
+
+async def connect(self, *args, **kwargs):
+    raise AssertionError("the server must not touch Telegram while starting")
+
+telethon.TelegramClient.connect = connect
+
+from telegram_mcp_ag import server
+
+server._runner.main = lambda: print("runner-called", server._serve_mode.is_http())
+
+
+async def _login_server():
+    print("login-server-called")
+
+
+server._run_login_server = _login_server
+sys.argv = ["telegram-mcp-ag", *sys.argv[1:]]
+server.main()
+"""
+
+
+def _start(tmp_path, *argv, session=True, **extra):
+    return _run(_START, _env(tmp_path, session=session, **extra), *argv)
+
+
+def _all_output(done) -> str:
+    return done.stdout + done.stderr
+
+
+def test_stdio_is_not_affected(tmp_path):
+    done = _start(tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert "runner-called False" in done.stdout
+
+
+def test_http_without_key_does_not_start(tmp_path):
+    done = _start(tmp_path, MCP_TRANSPORT="http")
+    assert done.returncode == 1
+    assert "runner-called" not in done.stdout
+    assert "TELEGRAM_MCP_HTTP_TOKEN" in done.stderr
+    assert "config.env" in done.stderr
+    assert "Traceback" not in done.stderr
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t "])
+def test_blank_key_is_no_key(tmp_path, blank):
+    done = _start(tmp_path, MCP_TRANSPORT="http", TELEGRAM_MCP_HTTP_TOKEN=blank)
+    assert done.returncode == 1
+    assert "не задан ключ" in done.stderr
+    assert "runner-called" not in done.stdout
+
+
+def test_short_key_is_refused_in_russian_without_traceback(tmp_path):
+    short = "abcdefghij"
+    done = _start(tmp_path, MCP_TRANSPORT="http", TELEGRAM_MCP_HTTP_TOKEN=short)
+    assert done.returncode == 1
+    assert "слишком короткий" in done.stderr
+    assert "32" in done.stderr
+    assert "Traceback" not in done.stderr
+    assert short not in _all_output(done)
+
+
+def test_key_with_unprintable_characters_is_refused(tmp_path):
+    bad = "x" * 40 + " tail"
+    done = _start(tmp_path, MCP_TRANSPORT="http", TELEGRAM_MCP_HTTP_TOKEN=bad)
+    assert done.returncode == 1
+    assert "Traceback" not in done.stderr
+    assert "пробел" in done.stderr
+    assert "x" * 40 not in _all_output(done)
+
+
+def test_http_without_session_points_to_terminal_login(tmp_path):
+    done = _start(tmp_path, session=False, MCP_TRANSPORT="http", TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY)
+    assert done.returncode == 1
+    assert "telegram-mcp-ag-login" in done.stderr
+    # The QR login mode must not come up, and nothing may be left of its throwaway folder.
+    assert "login-server-called" not in done.stdout
+    assert "runner-called" not in done.stdout
+    assert GOOD_KEY not in _all_output(done)
+
+
+def test_stdio_without_session_still_goes_to_login_mode(tmp_path):
+    done = _start(tmp_path, session=False)
+    assert done.returncode == 0, done.stderr
+    assert "login-server-called" in done.stdout
+
+
+def test_sse_is_refused(tmp_path):
+    done = _start(tmp_path, MCP_TRANSPORT="sse", TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY)
+    assert done.returncode == 1
+    assert "stdio" in done.stderr and "http" in done.stderr.lower()
+    assert "runner-called" not in done.stdout
+    assert GOOD_KEY not in _all_output(done)
+
+
+def test_transport_flag_is_checked_like_the_variable(tmp_path):
+    done = _start(tmp_path, "--transport", "http")
+    assert done.returncode == 1
+    assert "TELEGRAM_MCP_HTTP_TOKEN" in done.stderr
+    sse = _start(tmp_path, "--transport", "sse", TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY)
+    assert sse.returncode == 1
+    no_session = _start(
+        tmp_path, "--transport", "http", session=False, TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY
+    )
+    assert no_session.returncode == 1
+    assert "telegram-mcp-ag-login" in no_session.stderr
+
+
+def test_flag_stdio_does_not_beat_the_variable(tmp_path):
+    # Upstream copies the flag into MCP_TRANSPORT only when it is not stdio.
+    done = _start(tmp_path, "--transport", "stdio", MCP_TRANSPORT="http")
+    assert done.returncode == 1
+    assert "TELEGRAM_MCP_HTTP_TOKEN" in done.stderr
+
+
+@pytest.mark.parametrize("how", ["env", "flag"])
+def test_http_with_key_and_session_starts(tmp_path, how):
+    if how == "env":
+        done = _start(tmp_path, MCP_TRANSPORT="http", TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY)
+    else:
+        done = _start(tmp_path, "--transport", "http", TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY)
+    assert done.returncode == 0, done.stderr
+    assert "runner-called True" in done.stdout
+    assert GOOD_KEY not in _all_output(done)
+
+
+def test_key_comes_from_config_env(tmp_path):
+    config_dir = tmp_path / "telegram-mcp-ag"
+    config_dir.mkdir()
+    (config_dir / "config.env").write_text(
+        f"TELEGRAM_API_ID=1\nTELEGRAM_API_HASH=test-hash\nMCP_TRANSPORT=http\n"
+        f"TELEGRAM_MCP_HTTP_TOKEN={GOOD_KEY}\nTELEGRAM_SESSION_STRING={_session()}\n",
+        encoding="utf-8",
+    )
+    env = _env(tmp_path, session=False)
+    done = _run(_START, env)
+    assert done.returncode == 0, done.stderr
+    assert "runner-called True" in done.stdout
+    assert GOOD_KEY not in _all_output(done)
+
+
+# --- the built application -------------------------------------------------
+
+_APP = """
+import json
+import sys
+
+from starlette.testclient import TestClient
+
+from telegram_mcp_ag import server
+
+server._runtime._apply_exposed_tools_mode()
+expected = sorted(tool.name for tool in server.mcp._tool_manager.list_tools())
+app = server.mcp.streamable_http_app()
+good = sys.argv[1]
+headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+init = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": "2025-03-26",
+        "capabilities": {},
+        "clientInfo": {"name": "test", "version": "0"},
+    },
+}
+
+
+def payload(response):
+    for line in response.text.splitlines():
+        if line.startswith("data:"):
+            return json.loads(line[5:])
+    return response.json()
+
+
+out = {}
+with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+    out["no_header"] = client.post("/mcp", json=init, headers=headers).status_code
+    out["wrong_key"] = client.post(
+        "/mcp", json=init, headers={**headers, "Authorization": "Bearer " + "w" * 40}
+    ).status_code
+    ok = {**headers, "Authorization": "Bearer " + good}
+    first = client.post("/mcp", json=init, headers=ok)
+    out["good_key"] = first.status_code
+    session_id = first.headers.get("mcp-session-id")
+    if session_id:
+        ok["mcp-session-id"] = session_id
+    client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"}, headers=ok)
+    listed = client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=ok)
+    out["listed"] = sorted(tool["name"] for tool in payload(listed)["result"]["tools"])
+out["expected"] = expected
+print(json.dumps(out))
+"""
+
+
+def _app(tmp_path, **extra):
+    env = _env(
+        tmp_path,
+        MCP_TRANSPORT="http",
+        TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY,
+        **extra,
+    )
+    done = _run(_APP, env, GOOD_KEY)
+    assert done.returncode == 0, done.stderr[-2000:]
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_http_app_checks_the_key(tmp_path):
+    out = _app(tmp_path)
+    assert out["no_header"] == 401
+    assert out["wrong_key"] == 401
+    assert out["good_key"] == 200
+
+
+def test_http_tool_list_is_the_same_as_in_stdio(tmp_path):
+    out = _app(tmp_path)
+    assert out["listed"] == out["expected"]
+    for name in ("transcribe_voice_messages", "check_transcription_access", "list_accounts"):
+        assert name in out["listed"]
+    for hidden in ("prepare_upload", "prepare_media_stream", "transcribe_voice", "open_photo"):
+        assert hidden not in out["listed"]
+    # read-only by default: nothing that sends or changes
+    assert "send_message" not in out["listed"]
+
+
+# --- texts of a dead session ------------------------------------------------
+
+_TEXTS = """
+import json
+
+from telegram_mcp_ag import server
+
+c = server._connections
+out = {}
+for kind in (c.REVOKED, c.DUPLICATE):
+    out[kind] = c.lost_text("work", kind)
+    out[kind + "_deleted"] = c.lost_text("work", kind, True)
+out["forgotten"] = c.forgotten_key_text("work")
+out["forgotten_unknown"] = c.forgotten_key_text(None)
+print(json.dumps(out))
+"""
+
+
+def _texts(tmp_path, **extra) -> dict:
+    done = _run(_TEXTS, _env(tmp_path, **extra))
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_dead_session_texts_in_server_mode(tmp_path):
+    texts = _texts(tmp_path, MCP_TRANSPORT="http", TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY)
+    for key, text in texts.items():
+        assert "перезапустите службу" in text, key
+        assert "прямо в чате" not in text, key
+        assert "QR" not in text, key
+        assert "перезапустите MCP-клиент" not in text, key
+        assert "--relogin" in text, key
+        assert GOOD_KEY not in text, key
+    assert "--account work" in texts["revoked"]
+
+
+def test_dead_session_texts_in_stdio_are_as_before(tmp_path):
+    texts = _texts(tmp_path)
+    assert "прямо в чате" in texts["revoked_deleted"]
+    assert "перезапустите MCP-клиент" in texts["revoked"]
+    for key, text in texts.items():
+        assert "перезапустите службу" not in text, key

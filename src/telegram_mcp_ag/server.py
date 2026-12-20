@@ -30,6 +30,7 @@ from telethon.tl import functions, types
 
 from telegram_mcp_ag import config as _config
 from telegram_mcp_ag import relogin as _relogin
+from telegram_mcp_ag import serve_mode as _serve_mode
 
 # Login-only mode: credentials are there but no session is. Rather than dying
 # and sending the user to the terminal, the server comes up with only the QR
@@ -281,6 +282,13 @@ def _relogin_user_message(error: BaseException) -> Optional[str]:
     label = _connections.label_for_call()
     if label is None:
         # A tool without `account` on a server with several accounts: nothing says whose session it is.
+        if _serve_mode.is_http():
+            return (
+                "Сессия одного из аккаунтов Telegram отозвана, но определить, какого именно, "
+                "не удалось. Вызовите любой инструмент чтения по каждому аккаунту (параметр "
+                "account): тот, чья сессия отозвана, ответит командой для входа заново. "
+                f"{_relogin.server_mode_instructions()}"
+            )
         return (
             "Сессия одного из аккаунтов Telegram отозвана, но определить, какого именно, "
             "не удалось. Вызовите любой инструмент чтения по каждому аккаунту (параметр "
@@ -333,9 +341,10 @@ log_and_format_error = _patch_log_and_format_error()
 #   view_video            needs ffmpeg on the user's machine and transcribes the sound
 #                         with upstream's engine, past the quota check of ours.
 #   prepare_upload        an upload URL for a client on another machine; works only
-#                         with the HTTP transport, and we run over stdio.
+#                         with the HTTP transport. Stays hidden there too: files of a
+#                         remote client are not part of the server mode.
 #   prepare_media_stream  a one-use bearer for streaming a video or voice to a local
-#                         importer; works only with the HTTP transport, like prepare_upload.
+#                         importer; hidden in the HTTP mode as well, like prepare_upload.
 _HIDDEN_UPSTREAM_TOOLS = frozenset(
     {
         "transcribe_voice",
@@ -1684,7 +1693,13 @@ def _drop_unusable_allowed_roots() -> None:
 
 
 def main() -> None:
-    """Start the upstream STDIO server after registering this package's tools."""
+    """Start the upstream server (stdio, or HTTP in the server mode) after registering our tools."""
+    # Before anything else: the server mode must not start without a key or a session.
+    _serve_mode.check_or_exit(
+        sys.argv[1:],
+        has_session=not _LOGIN_MODE,
+        cleanup=lambda: shutil.rmtree(_LOGIN_TMPDIR, ignore_errors=True) if _LOGIN_TMPDIR else None,
+    )
     _drop_unusable_allowed_roots()
     if not _LOGIN_MODE:
         _runner.main()
