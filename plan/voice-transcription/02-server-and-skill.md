@@ -440,6 +440,8 @@ grep -n "5c044a1\|eb98c004" pyproject.toml                         # тольк�
 1. Папки `TELEGRAM_ALLOWED_FOLDERS`: при неудачном чтении на старте чаты из папок закрыты до правки
    папки — нет повтора и признака «загружено», чтение только при старте. Наш обход — обёртка над
    приватными `_load_members`/`_log_unreadable` и копия обработчика из `install`.
+   **20.12.2026: вопрос автору — issue chigwell/telegram-mcp#655** (задумано ли так; примет ли PR
+   с признаком «загружено» и повторным чтением через `refresh`). PR — после ответа.
 2. Залипание пробы автомата в `runtime._check_resolve_floodgate`: `breaker.check("resolve_username",
    label)` выдаёт пробу, а `_floodgate_settle` закрывает её под именем внешнего инструмента
    (`get_chat` и т. п.). После flood на resolve и истёкшего cooldown поиск по @username навсегда
