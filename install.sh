@@ -1118,7 +1118,7 @@ _install_claude_skill() {
     # copied there too -- see install_codex_skills().
     local name="$1" dest="${2:-$HOME/.claude/skills}/$1"
     mkdir -p "$dest"
-    if curl -fsSL "https://raw.githubusercontent.com/agroznykh/telegram-mcp-ag/$REPO_REF/.claude/skills/$name/SKILL.md" \
+    if curl -fsSL "https://raw.githubusercontent.com/agroznykh/telegram-mcp-ag/$REPO_REF/skills/$name/SKILL.md" \
         -o "$dest/SKILL.md" 2>/dev/null; then
         ok "Скилл $name установлен ($dest)."
     else
@@ -1135,7 +1135,7 @@ _install_claude_skill() {
 # every non-developer already knows how to find. The version in the name
 # tells uploads of different skill versions apart.
 _install_claude_skill_zip() {
-    local base="https://raw.githubusercontent.com/agroznykh/telegram-mcp-ag/$REPO_REF/.claude/skills"
+    local base="https://raw.githubusercontent.com/agroznykh/telegram-mcp-ag/$REPO_REF/skills"
     local version="" name="telegram-digest-skill.zip"
     version="$(curl -fsSL "$base/telegram-digest/SKILL.md" 2>/dev/null |
         sed -nE 's/^[[:space:]]+version: "([0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' | head -1)" || true

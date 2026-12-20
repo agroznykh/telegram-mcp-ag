@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKILLS_DIR = REPO_ROOT / ".claude" / "skills"
+SKILLS_DIR = REPO_ROOT / "skills"
 SKILL_MD = SKILLS_DIR / "telegram-digest" / "SKILL.md"
 
 # Claude Desktop shows this as the skill's Version, and the installers read it for
@@ -47,7 +47,7 @@ def test_only_the_current_versions_zip_is_checked_in():
     version = METADATA_VERSION.search(SKILL_MD.read_text(encoding="utf-8")).group(1)
     assert sorted(p.name for p in SKILLS_DIR.glob("telegram-digest*.zip")) == [
         f"telegram-digest-skill-{version}.zip"
-    ], "rerun 'python3 .claude/skills/build_zip.py' after raising metadata.version"
+    ], "rerun 'python3 skills/build_zip.py' after raising metadata.version"
 
 
 def test_skill_zip_matches_source():
@@ -63,5 +63,5 @@ def test_skill_zip_matches_source():
     # real mismatch between the zip and its source.
     assert zipped.replace(b"\r\n", b"\n") == SKILL_MD.read_bytes().replace(b"\r\n", b"\n"), (
         "the skill zip is stale -- rerun "
-        "'python3 .claude/skills/build_zip.py' after editing SKILL.md"
+        "'python3 skills/build_zip.py' after editing SKILL.md"
     )

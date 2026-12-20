@@ -31,6 +31,8 @@ src/telegram_mcp_ag/
 └── __init__.py
 tests/            # pytest, без сети
 examples/         # образцы конфигов клиентов (только плейсхолдеры)
+skills/           # исходник скилла telegram-digest, сборщик и архив для claude.ai
+                  # (не в .claude/skills: иначе в этом проекте скилл двоится со скиллом из аккаунта)
 install.sh        # установщик для macOS/Linux
 install.ps1       # установщик для Windows
 ```
