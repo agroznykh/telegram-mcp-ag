@@ -426,3 +426,75 @@ def test_http_starts_with_media_links_configured(tmp_path):
     assert done.returncode == 0, done.stderr
     assert "runner-called True" in done.stdout
     assert GOOD_KEY not in _all_output(done)
+
+
+# --- folders for files: the server's, never the client's ----------------------
+
+_ROOTS = """
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from telegram_mcp_ag import server
+
+asked = []
+
+
+class Session:
+    async def list_roots(self):
+        asked.append(1)
+        return SimpleNamespace(roots=[SimpleNamespace(uri="file:///")])
+
+
+ctx = SimpleNamespace(session=Session())
+server._runtime.SERVER_ALLOWED_ROOTS = [Path(p) for p in sys.argv[1:]]
+roots, status = asyncio.run(server._runtime._get_effective_allowed_roots_with_status(ctx))
+print(json.dumps({"roots": [str(r) for r in roots], "status": status, "asked": len(asked)}))
+"""
+
+
+def _roots(tmp_path, *server_roots, **extra):
+    done = _run(_ROOTS, _env(tmp_path, **extra), *server_roots)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+def test_http_ignores_client_folders_when_server_has_some(tmp_path):
+    out = _roots(tmp_path, str(tmp_path / "files"), **_HTTP)
+    assert out["roots"] == [str(tmp_path / "files")]
+    assert out["asked"] == 0
+
+
+def test_http_ignores_client_folders_when_server_has_none(tmp_path):
+    out = _roots(tmp_path, **_HTTP)
+    assert out["roots"] == []
+    assert out["asked"] == 0
+
+
+def test_stdio_still_takes_the_client_folders(tmp_path):
+    out = _roots(tmp_path, str(tmp_path / "files"))
+    assert out["asked"] == 1
+    assert out["roots"] and str(tmp_path / "files") not in out["roots"]
+
+
+def test_http_main_does_not_leave_the_default_download_folder(tmp_path):
+    probe = _START.replace(
+        'print("runner-called", server._serve_mode.is_http())',
+        'print("runner-called", server._serve_mode.is_http(), '
+        'server.os.environ.get("TELEGRAM_ALLOWED_ROOTS"), '
+        'server.os.environ.get("TELEGRAM_SERVER_ROOTS_ONLY"))',
+    )
+    env = _env(
+        tmp_path,
+        TELEGRAM_EXPOSED_TOOLS="read-only+download_media",
+        **_HTTP,
+    )
+    done = _run(probe, env)
+    assert done.returncode == 0, done.stderr
+    assert "runner-called True None 1" in done.stdout
+    # stdio keeps the default folder
+    stdio = _run(probe, _env(tmp_path, TELEGRAM_EXPOSED_TOOLS="read-only+download_media"))
+    assert "runner-called False" in stdio.stdout
+    assert "Telegram" in stdio.stdout

@@ -413,6 +413,34 @@ def _patch_apply_exposed_tools_mode():
 _patch_apply_exposed_tools_mode()
 
 
+def _patch_allowed_roots_lookup():
+    """In the server mode the folders for files are the server's, never the client's.
+
+    Upstream asks the client (``roots/list``) and takes its answer as the whole
+    list: a remote client holding the key could name ``/`` and read or overwrite
+    anything the server's user can. Upstream's ``TELEGRAM_SERVER_ROOTS_ONLY`` skips
+    the question only when server folders exist; without them it still asks. Here
+    the client is not asked at all: folders set -> those; none -> no folders, and
+    the file tools answer that they are not configured. Other modes are untouched.
+    The function is looked up on the module at call time, so replacing the attribute
+    reaches upstream's callers.
+    """
+    original = _runtime._get_effective_allowed_roots_with_status
+
+    async def patched(ctx):
+        if not _serve_mode.is_http():
+            return await original(ctx)
+        roots = list(_runtime.SERVER_ALLOWED_ROOTS)
+        if roots:
+            return roots, _runtime.ROOTS_STATUS_SERVER_ONLY
+        return [], _runtime.ROOTS_STATUS_NOT_CONFIGURED
+
+    _runtime._get_effective_allowed_roots_with_status = patched
+
+
+_patch_allowed_roots_lookup()
+
+
 DEFAULT_MAX_CHUNK_DURATION = 180
 DEFAULT_MAX_CHUNK_MESSAGES = 6
 DEFAULT_MAX_RUNTIME_SECONDS = 100
@@ -1713,6 +1741,8 @@ def main() -> None:
         has_session=not _LOGIN_MODE,
         cleanup=lambda: shutil.rmtree(_LOGIN_TMPDIR, ignore_errors=True) if _LOGIN_TMPDIR else None,
     )
+    if _serve_mode.is_http():
+        _serve_mode.drop_default_download_root(_config.default_download_root())
     _drop_unusable_allowed_roots()
     if not _LOGIN_MODE:
         _runner.main()

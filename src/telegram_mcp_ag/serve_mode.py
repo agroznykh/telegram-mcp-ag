@@ -114,6 +114,18 @@ def drop_blank_settings() -> None:
             del os.environ[name]
 
 
+def drop_default_download_root(default_root) -> None:
+    """In the server mode the folder for files is the operator's explicit choice.
+
+    The installers' default (``<Downloads>/Telegram``) is meant for a desktop
+    where the client names its own folders; on a server it would silently open a
+    folder nobody picked. The same value set by hand is dropped too: use another path.
+    """
+    value = os.environ.get("TELEGRAM_ALLOWED_ROOTS", "").strip()
+    if value and value == str(default_root):
+        del os.environ["TELEGRAM_ALLOWED_ROOTS"]
+
+
 def check_or_exit(argv, has_session: bool, cleanup=None) -> str:
     """Resolve the transport, refuse a start that is not safe, and return the transport.
 
@@ -130,4 +142,8 @@ def check_or_exit(argv, has_session: bool, cleanup=None) -> str:
         sys.exit(1)
     if transport != "stdio":
         os.environ[TRANSPORT_ENV] = transport
+    if transport == "http":
+        # Upstream's own switch; it works only when server folders exist, so
+        # server.py also replaces the lookup itself (see _server_folders_only).
+        os.environ["TELEGRAM_SERVER_ROOTS_ONLY"] = "1"
     return transport
