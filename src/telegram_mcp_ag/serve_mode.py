@@ -95,12 +95,32 @@ def startup_problem(transport: str, token: Optional[str], has_session: bool) -> 
     return None
 
 
+# config.load() copies blank values from config.env into the environment; upstream
+# reads them as "" (MCP_HOST= would listen on every interface, MCP_PORT= is a
+# ValueError, MCP_TRANSPORT= breaks even stdio). A blank value means "not set".
+BLANKABLE_ENV = (
+    "MCP_TRANSPORT",
+    "MCP_HOST",
+    "MCP_PORT",
+    "MCP_ALLOWED_HOSTS",
+    "MCP_ALLOWED_ORIGINS",
+)
+
+
+def drop_blank_settings() -> None:
+    for name in BLANKABLE_ENV:
+        value = os.environ.get(name)
+        if value is not None and not value.strip():
+            del os.environ[name]
+
+
 def check_or_exit(argv, has_session: bool, cleanup=None) -> str:
     """Resolve the transport, refuse a start that is not safe, and return the transport.
 
     Also writes the resolved transport to ``MCP_TRANSPORT`` so that texts read the
     same value upstream will use.
     """
+    drop_blank_settings()
     transport = effective_transport(argv)
     problem = startup_problem(transport, os.environ.get(TOKEN_ENV), has_session)
     if problem:

@@ -41,6 +41,9 @@ def _env(tmp_path, session: bool = True, **extra: str) -> dict:
     if session:
         env["TELEGRAM_SESSION_STRING"] = _session()
     env.update(extra)
+    # The child writes Russian texts: UTF-8 on every OS, and the same one we decode with.
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     return env
 
 
@@ -50,6 +53,8 @@ def _run(script: str, env: dict, *argv: str):
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
 
@@ -170,6 +175,46 @@ def test_flag_stdio_does_not_beat_the_variable(tmp_path):
     done = _start(tmp_path, "--transport", "stdio", MCP_TRANSPORT="http")
     assert done.returncode == 1
     assert "TELEGRAM_MCP_HTTP_TOKEN" in done.stderr
+
+
+_ENV_PROBE = _START.replace(
+    'server._runner.main = lambda: print("runner-called", server._serve_mode.is_http())',
+    "import os\n\n\n"
+    "def _main():\n"
+    '    print("runner-called", server._serve_mode.is_http())\n'
+    "    print(sorted(n for n in os.environ if n.startswith('MCP_')))\n\n\n"
+    "server._runner.main = _main",
+)
+assert "_main" in _ENV_PROBE
+
+
+@pytest.mark.parametrize(
+    "name", ["MCP_TRANSPORT", "MCP_HOST", "MCP_PORT", "MCP_ALLOWED_HOSTS", "MCP_ALLOWED_ORIGINS"]
+)
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_blank_settings_are_dropped_in_stdio(tmp_path, name, blank):
+    done = _run(_ENV_PROBE, _env(tmp_path, **{name: blank}))
+    assert done.returncode == 0, done.stderr
+    assert "runner-called False" in done.stdout
+    assert name not in done.stdout.split("runner-called False", 1)[1]
+
+
+@pytest.mark.parametrize("name", ["MCP_HOST", "MCP_PORT", "MCP_ALLOWED_HOSTS", "MCP_ALLOWED_ORIGINS"])
+def test_blank_settings_are_dropped_in_http(tmp_path, name):
+    done = _run(
+        _ENV_PROBE,
+        _env(tmp_path, MCP_TRANSPORT="http", TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY, **{name: ""}),
+    )
+    assert done.returncode == 0, done.stderr
+    tail = done.stdout.split("runner-called True", 1)[1]
+    assert name not in tail
+    assert "MCP_TRANSPORT" in tail
+
+
+def test_blank_transport_from_config_does_not_hide_the_flag(tmp_path):
+    done = _run(_ENV_PROBE, _env(tmp_path, MCP_TRANSPORT="", TELEGRAM_MCP_HTTP_TOKEN=GOOD_KEY), "--transport", "http")
+    assert done.returncode == 0, done.stderr
+    assert "runner-called True" in done.stdout
 
 
 @pytest.mark.parametrize("how", ["env", "flag"])
@@ -295,6 +340,7 @@ for kind in (c.REVOKED, c.DUPLICATE):
     out[kind] = c.lost_text("work", kind)
     out[kind + "_deleted"] = c.lost_text("work", kind, True)
 out["forgotten"] = c.forgotten_key_text("work")
+out["revoked_deleted_named"] = c.lost_text("work", c.REVOKED, True)
 out["forgotten_unknown"] = c.forgotten_key_text(None)
 print(json.dumps(out))
 """
@@ -313,9 +359,12 @@ def test_dead_session_texts_in_server_mode(tmp_path):
         assert "прямо в чате" not in text, key
         assert "QR" not in text, key
         assert "перезапустите MCP-клиент" not in text, key
-        assert "--relogin" in text, key
+        assert "--relogin" in text or "-Relogin" in text, key
         assert GOOD_KEY not in text, key
-    assert "--account work" in texts["revoked"]
+    assert "--account work" in texts["revoked"] or "-Account work" in texts["revoked"]
+    # The only account's session was deleted: the command is the one without a label
+    assert "--account" not in texts["revoked_deleted"]
+    assert "-Account" not in texts["revoked_deleted"]
 
 
 def test_dead_session_texts_in_stdio_are_as_before(tmp_path):

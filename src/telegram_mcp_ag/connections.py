@@ -209,10 +209,12 @@ _CAUSE = {
 }
 
 
-def _server_mode_lost_text(label: str, kind: str) -> str:
+def _server_mode_lost_text(label: str, kind: str, deleted: bool = False) -> str:
     """Server mode (HTTP): log in again on the machine of the server, then restart the service."""
     try:
-        command = _relogin.server_mode_instructions(label)
+        # The only account's session is already deleted, so the installer no longer
+        # knows the label: the command is the one without it, as in stdio.
+        command = _relogin.server_mode_instructions(None if deleted else label)
     except _config.ConfigError:
         command = _relogin.server_mode_instructions()
     others = " Сессии остальных аккаунтов не тронуты." if len(_runtime.clients) > 1 else ""
@@ -231,7 +233,7 @@ def lost_text(label: str, kind: str, deleted: bool = False) -> str:
     no punctuation after it: the label is its final word and may be copied.
     """
     if _serve_mode.is_http() and kind != DEACTIVATED:
-        return _server_mode_lost_text(label, kind)
+        return _server_mode_lost_text(label, kind, deleted)
     if deleted:
         return _single_text()
     if kind == DEACTIVATED:
