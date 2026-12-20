@@ -3,18 +3,30 @@
 import asyncio
 import importlib
 import json
+import math
 import os
 import pkgutil
 import shutil
 import sys
 import tempfile
 import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import List, Optional, Union
 
-from telethon.errors.rpcerrorlist import PremiumAccountRequiredError
-from telethon.tl import functions
+from telethon import events
+from telethon.errors import RPCError
+from telethon.errors.common import AuthKeyNotFound, BadMessageError
+from telethon.errors.rpcbaseerrors import ServerError, TimedOutError
+from telethon.errors.rpcerrorlist import (
+    FloodPremiumWaitError,
+    FloodWaitError,
+    PremiumAccountRequiredError,
+    rpc_errors_dict,
+)
+from telethon.tl import functions, types
 
 from telegram_mcp_ag import config as _config
 from telegram_mcp_ag import relogin as _relogin
@@ -117,6 +129,15 @@ from telegram_mcp.runtime import (
     validate_id,
     with_account,
 )
+
+# Every transcription request leaves through this upstream function, never through
+# a plain `cl(TranscribeAudioRequest(...))`: it takes a floodgate slot right before
+# each real send (Telethon's own repeats included), does not sleep through a
+# FloodWait, and raises it at once. It is private (upstream promises nothing about
+# it), but the upstream SHA is pinned and tests/test_upstream_surface.py checks the
+# contract we rely on: when that fails after a bump, read the diff of
+# telegram_mcp/transcription.py (plan/voice-transcription/02-decisions.md, R-2).
+from telegram_mcp.transcription import _send_transcribe_request  # noqa: E402
 
 # Replaces upstream's list_inline_buttons / press_inline_button, which cannot see
 # the buttons of rich messages. Imported here so it lands before the exposure
@@ -253,6 +274,9 @@ if _LOGIN_MODE:
 def _relogin_user_message(error: BaseException) -> Optional[str]:
     kind = _connections.session_error_kind(error)
     if kind is None:
+        if isinstance(error, AuthKeyNotFound):
+            # Transient, nothing is marked or erased; the answer only says what to do if it stays.
+            return _connections.forgotten_key_text(_connections.label_for_call())
         return None
     label = _connections.label_for_call()
     if label is None:
@@ -371,13 +395,25 @@ DEFAULT_MAX_CHUNK_DURATION = 180
 DEFAULT_MAX_CHUNK_MESSAGES = 6
 DEFAULT_MAX_RUNTIME_SECONDS = 100
 DEFAULT_REQUEST_TIMEOUT = 30
-# Telegram doesn't always have a transcription ready by the first poll, even
-# after the request succeeds (`pending=True` in the response). 2 retries at
-# 1.5s wasn't always enough in practice -- short clips have come back still
-# pending after ~8s of waiting; 4 retries at 2s gives more room before the
-# caller has to poll again itself.
+# Kept in the signature of transcribe_voice_messages only: older `next_call`
+# answers carry them, and a refusal over an extra argument is worse than ignoring
+# it. Nothing polls any more: the final text is waited for as a Telegram update.
 DEFAULT_RETRY_COUNT = 4
 DEFAULT_RETRY_DELAY = 2.0
+
+# How long to wait for the final text (updateTranscribedAudio) of a recording that
+# came back pending, before asking Telegram once more. Same figure as upstream's
+# _UPDATE_WAIT_SECONDS: 27 of 28 updates arrived within 22.4 s when measured.
+TRANSCRIPT_UPDATE_WAIT_SECONDS = 30.0
+# Kept free at the end of the time the host gives a tool call (upstream cuts any
+# tool off after 55 s by default and throws the whole answer away), for building
+# the answer. Same as upstream's prefetch margin.
+TOOL_TIME_MARGIN_SECONDS = 5.0
+# Longest transcript text returned whole (about one and a half to two hours of
+# speech). Upstream's default of 4096 cut ordinary recordings short; no limit at
+# all would let one answer fill the client's context. Longer: ``truncated: true``.
+TRANSCRIPT_MAX_CHARS = 100_000
+TRUNCATED_MARKER = "... [truncated]"
 
 # What Telegram's native transcription actually handles today. Regular videos
 # and plain documents (even ones that happen to contain audio) come back as
@@ -402,8 +438,34 @@ def _account_state(cl) -> dict:
             "trial_remains_until_date": None,
             "weekly_quota": None,
             "max_trial_duration_seconds": None,
+            # When a failed read of the limits may be tried again (loop clock).
+            "limits_retry_at": None,
+            # (chat, message_id) -> when a request for it last got an answer. The
+            # free attempt for such a recording is already spent: Telegram keeps
+            # the text, so asking again must not be cut off by the quota.
+            "requested": {},
         },
     )
+
+
+REQUESTED_TTL_SECONDS = 7 * 24 * 3600  # the free quota is weekly
+REQUESTED_MAX_ENTRIES = 5000
+
+
+def _remember_requested(cl, chat_key, message_id: int) -> None:
+    requested = _account_state(cl)["requested"]
+    now = _now()
+    requested.pop((chat_key, message_id), None)
+    requested[(chat_key, message_id)] = now
+    for key in [k for k, at in requested.items() if now - at > REQUESTED_TTL_SECONDS]:
+        del requested[key]
+    while len(requested) > REQUESTED_MAX_ENTRIES:
+        del requested[next(iter(requested))]
+
+
+def _was_requested(cl, chat_key, message_id: int) -> bool:
+    at = _account_state(cl)["requested"].get((chat_key, message_id))
+    return at is not None and _now() - at <= REQUESTED_TTL_SECONDS
 
 
 async def _get_is_premium(cl) -> bool:
@@ -414,18 +476,98 @@ async def _get_is_premium(cl) -> bool:
     return state["is_premium"]
 
 
+async def _refresh_is_premium(cl, timeout: float) -> bool:
+    """Ask Telegram again whether the account is Premium (it may have been bought since).
+
+    Costs one ``get_me``. Any failure keeps what is known: a refusal that rests on
+    a stale status is worse than a refusal that rests on a status we could not renew.
+    """
+    state = _account_state(cl)
+    try:
+        me = await asyncio.wait_for(cl.get_me(), timeout=timeout)
+    except Exception as error:
+        _reraise_session_error(error)
+        return bool(state["is_premium"])
+    state["is_premium"] = bool(getattr(me, "premium", False))
+    return state["is_premium"]
+
+
+# How long "the limits are unknown" is remembered after a failed read, so a broken
+# or flooded request is not repeated by every call. A read that went through but
+# had neither key is remembered for much longer: the config does not change by itself.
+LIMITS_RETRY_SECONDS = 120.0
+LIMITS_ABSENT_RETRY_SECONDS = 3600.0
+
+
+def _limits_unknown_for(cl, seconds: float) -> None:
+    _account_state(cl)["limits_retry_at"] = _now() + seconds
+
+
+class _LimitsFlood(Exception):
+    """A FloodWait seen inside the sender, carried past Telethon's own handling of it."""
+
+    def __init__(self, error) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+async def _read_app_config(cl):
+    """``help.getAppConfig`` without sleeping through a FloodWait.
+
+    Telethon compares a FloodWait that comes back from the server with the *client's*
+    ``flood_sleep_threshold`` (upstream sets 60), not with the argument of ``_call``:
+    the argument only governs a flood cached earlier. So, as upstream's sender for
+    ``TranscribeAudioRequest`` does, the flood is caught inside a wrapped sender and
+    raised past ``_call``; it is written to Telethon's flood cache here, as ``_call``
+    would have done. The client's setting is left alone (R-18).
+    """
+    request = functions.help.GetAppConfigRequest(hash=0)
+
+    async def send(rpc, **kwargs):
+        try:
+            return await cl._sender.send(rpc, **kwargs)
+        except (FloodWaitError, FloodPremiumWaitError) as error:
+            raise _LimitsFlood(error) from None
+
+    try:
+        return await cl._call(SimpleNamespace(send=send), request, flood_sleep_threshold=0)
+    except _LimitsFlood as flood:
+        error = flood.error
+        cl._flood_waited_requests[request.CONSTRUCTOR_ID] = time.time() + error.seconds
+        if error.seconds == 0:  # Telethon does the same for FLOOD_WAIT_0 on test servers
+            error.seconds = 1
+        raise error from None
+
+
 async def _get_trial_limits(cl) -> tuple[Optional[int], Optional[int]]:
     """Return (weekly_quota, max_trial_duration_seconds) from help.getAppConfig.
 
     These are the same values Telegram's official clients read to show "N
     free transcriptions per week, up to M seconds each" — global ceilings,
     not this account's remaining count.
+
+    A FloodWait is not slept through (see ``_read_app_config``): the limits are then
+    unknown until the flood is over. A read without the keys is remembered for an
+    hour; a failed read (timeout, connection) only lasts for the call it happened in.
     """
     state = _account_state(cl)
     if state["weekly_quota"] is not None or state["max_trial_duration_seconds"] is not None:
         return state["weekly_quota"], state["max_trial_duration_seconds"]
+    retry_at = state.get("limits_retry_at")
+    if retry_at is not None and _now() < retry_at:
+        return None, None
 
-    result = await cl(functions.help.GetAppConfigRequest(hash=0))
+    try:
+        result = await _read_app_config(cl)
+    except RPCError as error:
+        _reraise_session_error(error)
+        seconds = getattr(error, "seconds", None)
+        if isinstance(error, (FloodWaitError, FloodPremiumWaitError)):
+            # A flood is remembered for as long as Telegram says it lasts.
+            _limits_unknown_for(cl, float(seconds) if seconds else LIMITS_RETRY_SECONDS)
+        # Any other failure (Telegram's trouble, the connection) is only unknown for
+        # this call: remembering it would refuse nothing but also never look again.
+        return None, None
     config = getattr(result, "config", None)
     for entry in getattr(config, "value", None) or []:
         key = getattr(entry, "key", None)
@@ -435,6 +577,8 @@ async def _get_trial_limits(cl) -> tuple[Optional[int], Optional[int]]:
         elif key == "transcribe_audio_trial_duration_max" and raw_value is not None:
             state["max_trial_duration_seconds"] = int(raw_value)
 
+    if state["weekly_quota"] is None and state["max_trial_duration_seconds"] is None:
+        _limits_unknown_for(cl, LIMITS_ABSENT_RETRY_SECONDS)
     return state["weekly_quota"], state["max_trial_duration_seconds"]
 
 
@@ -505,27 +649,60 @@ def _message_media_duration(msg) -> Optional[float]:
     for attr in getattr(document, "attributes", []) or []:
         duration = getattr(attr, "duration", None)
         if duration is not None:
-            return float(duration)
+            # Clients write duration=0 when they could not read it: that is "unknown", not "short".
+            return float(duration) if duration > 0 else None
     return None
 
 
-def _transcription_payload(cl, msg, result) -> dict:
-    text = getattr(result, "text", "") or ""
-    payload = {
+def _message_head(msg) -> dict:
+    return {
         "message_id": msg.id,
         "sender": get_sender_name(msg),
         "date": getattr(msg, "date", None),
         "media": _message_media_kind(msg),
         "duration": _message_media_duration(msg),
-        "transcription_id": getattr(result, "transcription_id", None),
-        "pending": bool(getattr(result, "pending", False)),
-        "text": sanitize_user_content(text) if text else "",
     }
+
+
+def _clean_transcript(text) -> tuple[str, bool]:
+    """Transcript text for the answer and whether it was cut at ``TRANSCRIPT_MAX_CHARS``.
+
+    Invisible characters out, empty stays empty. The one place the transcript is sanitized.
+    """
+    if not text:
+        return "", False
+    # No limit here: the cut below is ours, so that it can be told from a text
+    # that merely ends the way the sanitizer's marker looks.
+    cleaned = sanitize_user_content(text, max_length=10**9)
+    if len(cleaned) > TRANSCRIPT_MAX_CHARS:
+        return cleaned[:TRANSCRIPT_MAX_CHARS] + TRUNCATED_MARKER, True
+    return cleaned, False
+
+
+PENDING_NOTE = (
+    "Неполный текст: Telegram ещё расшифровывает эту запись. "
+    "Не выдавать за готовую расшифровку и не цитировать как сказанное целиком."
+)
+
+
+def _transcription_payload(
+    msg, result, *, text: str, transcription_id, pending: bool, partial_text: str = ""
+) -> dict:
+    """One answer item. ``text`` is only ever a final text; a pending one goes to ``partial_text``."""
+    payload = {
+        **_message_head(msg),
+        "transcription_id": transcription_id,
+        "pending": pending,
+    }
+    if pending:
+        payload["text"] = ""
+        payload["partial_text"] = _clean_transcript(partial_text)[0]
+        payload["note"] = PENDING_NOTE
+    else:
+        payload["text"], payload["truncated"] = _clean_transcript(text)
 
     trial_remains_num = getattr(result, "trial_remains_num", None)
     trial_remains_until_date = getattr(result, "trial_remains_until_date", None)
-    _record_trial_state(cl, trial_remains_num, trial_remains_until_date)
-
     if trial_remains_num is not None:
         payload["trial_remains_num"] = trial_remains_num
     if trial_remains_until_date is not None:
@@ -565,28 +742,548 @@ def _chunk_message_entries(
     return chunks
 
 
-async def _transcribe_one_message(
-    cl,
-    entity,
-    msg,
-    retry_count: int,
-    retry_delay: float,
-    request_timeout: float,
-) -> dict:
-    last_payload = None
-    for attempt in range(retry_count + 1):
-        result = await asyncio.wait_for(
-            cl(functions.messages.TranscribeAudioRequest(peer=entity, msg_id=msg.id)),
-            timeout=request_timeout,
-        )
-        last_payload = _transcription_payload(cl, msg, result)
-        last_payload["attempt"] = attempt + 1
-        if not last_payload["pending"] or last_payload["text"]:
-            break
-        if attempt < retry_count:
-            await asyncio.sleep(retry_delay)
+def _now() -> float:
+    """The event loop's clock: the one ``runtime.tool_time_left`` is measured on."""
+    return asyncio.get_running_loop().time()
 
-    return last_payload
+
+async def _pause(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _audio_advice() -> str:
+    """What to do with a recording Telegram will not transcribe: take the audio and do it elsewhere."""
+    if _config.download_media_enabled(os.environ.get("TELEGRAM_EXPOSED_TOOLS")):
+        return "Можно сохранить аудио инструментом download_media и расшифровать его другим способом."
+    return (
+        "Расшифровать иначе можно, сохранив аудио: владелец включает это значением "
+        "read-only+download_media в TELEGRAM_EXPOSED_TOOLS файла config.env."
+    )
+
+
+_RPC_NAMES: dict = {}
+
+
+def _rpc_names() -> dict:
+    """Class -> Telegram's name of the error, from Telethon's own table (built once)."""
+    if not _RPC_NAMES:
+        for name, cls in rpc_errors_dict.items():
+            _RPC_NAMES.setdefault(cls, name)
+    return _RPC_NAMES
+
+
+def _telegram_error_code(error: BaseException) -> str:
+    """The name Telegram gave the refusal (``MSG_VOICE_TOO_LONG``); never the exception's text.
+
+    Telethon's classes for known errors carry the *kind* in ``message``
+    (``BAD_REQUEST``, ``FORBIDDEN``): the name is in its table, looked up by class.
+    Only an error Telethon has no class for keeps Telegram's name in ``message``.
+    """
+    raw = _rpc_names().get(type(error)) or getattr(error, "message", "") or ""
+    code = "".join(ch for ch in str(raw).upper() if ch.isalnum() or ch == "_")
+    return code[:64] or type(error).__name__
+
+
+# Telegram's names for "try later" that are not 5xx: treated like a connection failure.
+TRANSIENT_RPC_NAMES = frozenset({"PREMIUM_CURRENTLY_UNAVAILABLE"})
+# The one name Telegram gives for "no free transcription for you" (quota spent, or
+# the recording is longer than the free limit): everything else with "PREMIUM" in it is not it.
+QUOTA_RPC_NAMES = frozenset({"PREMIUM_ACCOUNT_REQUIRED"})
+
+
+def _is_connection_failure(error: BaseException) -> bool:
+    """The connection to Telegram failed, or Telegram itself is having trouble: try again later.
+
+    Not a verdict on the recording. ``ValueError`` only with Telethon's own text
+    for "all the repeats failed" (``Request was unsuccessful N time(s)``): any other
+    ``ValueError`` is a bug of ours or of an updated upstream.
+    """
+    if isinstance(error, (ServerError, TimedOutError, BadMessageError, AuthKeyNotFound)):
+        return True
+    if isinstance(error, RPCError):
+        # "Premium is currently unavailable": Telegram's own temporary trouble, not a
+        # verdict on the recording and not an empty quota.
+        return _telegram_error_code(error) in TRANSIENT_RPC_NAMES
+    # (``TimeoutError`` is an ``OSError``: an expired request timeout is classified
+    # in ``_send``, where it is known which timeout it was.)
+    if isinstance(error, (ConnectionError, OSError)):
+        return True
+    return isinstance(error, ValueError) and str(error).startswith("Request was unsuccessful")
+
+
+def _log_unexpected(function_name: str, error: BaseException) -> None:
+    """A failure that is neither Telegram's answer nor the connection: ours; goes to the log."""
+    print(f"telegram-mcp-ag: unexpected error in {function_name}:", file=sys.stderr)
+    traceback.print_exception(error, file=sys.stderr)
+
+
+def _recording_error_text(error: BaseException) -> str:
+    """Plain-language ``error`` for one recording that Telegram refused (or the server failed on)."""
+    if not isinstance(error, RPCError):
+        return (
+            "Не удалось расшифровать эту запись из-за сбоя в самом сервере "
+            f"(сбой: {type(error).__name__}); подробности записаны в его журнал. "
+            "Повторять вызов бесполезно: сообщите владельцу."
+        )
+    code = _telegram_error_code(error)
+    if code == "MSG_VOICE_TOO_LONG":
+        return f"Запись слишком длинная: Telegram не берётся её расшифровывать. {_audio_advice()}"
+    if code == "TRANSCRIPTION_FAILED":
+        return f"Telegram не смог расшифровать эту запись. {_audio_advice()}"
+    if code == "MSG_VOICE_MISSING":
+        return "В этом сообщении нет записи для расшифровки."
+    return f"Telegram отказал в расшифровке этой записи (код: {code})."
+
+
+def _is_quota_error(error: BaseException) -> bool:
+    """Telegram's "Premium required" for a transcription: quota spent or recording too long.
+
+    By the exact name (``QUOTA_RPC_NAMES``), not by "PREMIUM" in it:
+    ``PREMIUM_CURRENTLY_UNAVAILABLE`` is a temporary failure on Telegram's side.
+    """
+    return isinstance(error, PremiumAccountRequiredError) or (
+        isinstance(error, RPCError) and _telegram_error_code(error) in QUOTA_RPC_NAMES
+    )
+
+
+def _quota_unclear_text() -> str:
+    return (
+        "Telegram отказал: запись могла оказаться длиннее бесплатного предела, или кончилась "
+        "недельная квота. Telegram Premium снимает оба ограничения. "
+        f"{_audio_advice()}"
+    )
+
+
+def _reraise_session_error(error: BaseException) -> None:
+    """A dead session is not this recording's trouble: it goes up to the call's own handler."""
+    if _connections.session_error_kind(error) is not None:
+        raise error
+
+
+class _Awaiting:
+    """A recording whose request came back pending: its final text is on the way."""
+
+    def __init__(self, entry: dict, result) -> None:
+        self.entry = entry
+        self.transcription_ids = [result.transcription_id]
+        self.partials = [getattr(result, "text", "") or ""]
+        self.sent_at = _now()
+        self.result = result
+        # Set when a repeated request answered with a final text.
+        self.text: Optional[str] = None
+        self.final_id = None
+        # Set when a repeated request was refused for this recording alone.
+        self.error: Optional[str] = None
+
+    def add_response(self, result) -> None:
+        self.result = result
+        self.partials.append(getattr(result, "text", "") or "")
+        if result.transcription_id not in self.transcription_ids:
+            self.transcription_ids.append(result.transcription_id)
+
+
+class _TranscriptionRun:
+    """One ``transcribe_voice_messages`` call: sends, waits for texts, keeps the books.
+
+    Requests go out in rounds (``run_round``): every recording of a round is sent,
+    then all the final texts are waited for together, then each text that did not
+    arrive is asked for once more. Nothing here polls. A request that cannot go out
+    now (no floodgate slot, FloodWait, no time) stops the sending for the rest of
+    the call (``stop_reason``); what is already in flight is still waited for.
+    """
+
+    def __init__(
+        self, cl, peer, *, request_timeout: float, end: float, chat_key=None, trial_limit=None
+    ) -> None:
+        self.cl = cl
+        # The free account's length limit, when known: only with it can a "Premium
+        # required" answer be told to be an empty quota (see ``_quota_certain``).
+        self.trial_limit = trial_limit
+        self.chat_key = chat_key
+        self.awaiting_all: list[_Awaiting] = []
+        self.peer = peer
+        self.request_timeout = request_timeout
+        self.end = end
+        self.finished: dict = {}  # transcription_id -> final text (pending=False updates)
+        self.partial: dict = {}  # transcription_id -> latest text of a pending update
+        self.arrived = asyncio.Event()
+        self.outcomes: dict[int, dict] = {}  # message_id -> answer item, ready or pending
+        self.processed: set[int] = set()  # message_ids with a final answer (text or error)
+        self.stop_reason: Optional[str] = None
+        self.retry_at: Optional[float] = None
+        self.quota_exhausted = False
+        self._event = events.Raw(types=types.UpdateTranscribedAudio)
+        self._callback = self._on_update
+
+    # -- the update handler -------------------------------------------------
+
+    async def _on_update(self, update) -> None:
+        transcription_id = getattr(update, "transcription_id", None)
+        text = getattr(update, "text", "") or ""
+        if getattr(update, "pending", False):
+            # A growing prefix, never the result.
+            self.partial[transcription_id] = text
+        else:
+            self.finished[transcription_id] = text
+        self.arrived.set()
+
+    def attach(self) -> None:
+        # Before the first request: the update can be dispatched before the reply is read.
+        self.cl.add_event_handler(self._callback, self._event)
+
+    def detach(self) -> None:
+        self.cl.remove_event_handler(self._callback, self._event)
+
+    # -- stopping -----------------------------------------------------------
+
+    def _stop(self, reason: str, retry_after: Optional[float] = None) -> None:
+        self.stop_reason = reason
+        if retry_after is not None:
+            self.retry_at = _now() + retry_after
+
+    @property
+    def retry_after(self) -> Optional[int]:
+        """Seconds still to wait, counted from now (the waiting for texts took time too)."""
+        if self.retry_at is None:
+            return None
+        return max(0, math.ceil(round(self.retry_at - _now(), 3)))
+
+    def _flood(self, error: Exception) -> None:
+        seconds = getattr(error, "seconds", None) or 0
+        self._stop("flood_wait", seconds)
+        # Hands the flood to the floodgate and its breaker, as every upstream tool does.
+        log_and_format_error("transcribe_voice_messages", error)
+
+    # -- one request --------------------------------------------------------
+
+    async def _send(self, msg) -> Optional[object]:
+        """Send one request. ``None`` means sending is over for this call (``stop_reason`` set).
+
+        Raises whatever Telegram answered with (the caller decides what that means
+        for the one recording). A request that got no answer within ``request_timeout``
+        is a stop with ``connection``: a dropped connection often looks exactly so.
+        """
+        request = functions.messages.TranscribeAudioRequest(peer=self.peer, msg_id=msg.id)
+        patience = min(self.request_timeout, 10.0)
+        while True:
+            left = self.end - _now()
+            if left < patience:
+                self._stop("time_budget")
+                return None
+            timeout = min(self.request_timeout, left)
+            try:
+                result = await asyncio.wait_for(
+                    _send_transcribe_request(self.cl, request), timeout=timeout
+                )
+            except asyncio.TimeoutError:
+                if timeout < self.request_timeout:
+                    # The call's own time ran out, not the request's patience.
+                    self._stop("time_budget")
+                    return None
+                self._stop("connection")
+                return None
+            except _runtime.TelegramRateLimitedError as error:
+                # Local: nothing went to Telegram, so nothing to hand to the floodgate.
+                wait = float(error.retry_after_sec)
+                if _now() + wait + patience <= self.end:
+                    await _pause(max(wait, 0.2))
+                    continue
+                self._stop("rate_limit", wait)
+                return None
+            except _runtime.FLOOD_WAIT_ERRORS as error:
+                self._flood(error)
+                return None
+            except Exception as error:
+                # A broken connection or Telegram's own trouble says nothing about this
+                # recording: stop sending, it stays in what is left. A dead session goes
+                # up; so does everything else (the caller tells Telegram's answer from our bug).
+                _reraise_session_error(error)
+                if _is_connection_failure(error):
+                    self._stop("connection")
+                    return None
+                raise
+            _record_trial_state(
+                self.cl,
+                getattr(result, "trial_remains_num", None),
+                getattr(result, "trial_remains_until_date", None),
+            )
+            _remember_requested(self.cl, self.chat_key, msg.id)
+            return result
+
+    def _quota_hit(self) -> None:
+        # Telegram's authoritative answer: no free attempts left (or this message
+        # doesn't qualify). Recorded so later calls in this session skip straight
+        # to the quota message instead of asking again.
+        _account_state(self.cl)["trial_remains_num"] = 0
+        self.quota_exhausted = True
+
+    def _quota_certain(self, msg) -> bool:
+        """Whether "Premium required" for this recording can only mean the quota is spent.
+
+        Telegram answers a too-long recording with the same error. So it is the quota
+        only when the limit is known and the recording is known to fit under it.
+        """
+        duration = _message_media_duration(msg)
+        return self.trial_limit is not None and duration is not None and duration <= self.trial_limit
+
+    def _quota_item(self, msg) -> dict:
+        return {
+            **_message_head(msg),
+            "error": _quota_exhausted_message(_account_state(self.cl)["trial_remains_until_date"]),
+        }
+
+    def _finish(self, msg, item: dict) -> None:
+        self.outcomes[msg.id] = item
+        self.processed.add(msg.id)
+
+    # -- a round ------------------------------------------------------------
+
+    async def run_round(self, chunk: list[dict]) -> None:
+        awaiting: list[_Awaiting] = []
+        for entry in chunk:
+            if self.stop_reason:
+                break
+            msg = entry["msg"]
+            if self.quota_exhausted and not _was_requested(self.cl, self.chat_key, msg.id):
+                self._finish(msg, self._quota_item(msg))
+                continue
+            try:
+                result = await self._send(msg)
+            except Exception as error:
+                # Whatever Telegram answered for this one recording, the others and
+                # everything already paid for stay. A dead session and a cancelled
+                # call (not an Exception) go on up. A connection failure never gets
+                # here (``_send`` stops the run). What is left is our own bug: it is
+                # logged with its traceback and costs this recording, not the batch.
+                _reraise_session_error(error)
+                if _is_quota_error(error) and self._quota_certain(msg):
+                    self._quota_hit()
+                    self._finish(msg, self._quota_item(msg))
+                elif _is_quota_error(error):
+                    # Quota or too long: not knowable. This recording gets the refusal;
+                    # the quota is not written off, the rest go on.
+                    self._finish(msg, {**_message_head(msg), "error": _quota_unclear_text()})
+                else:
+                    if not isinstance(error, RPCError):
+                        _log_unexpected("transcribe_voice_messages", error)
+                    self._finish(msg, {**_message_head(msg), "error": _recording_error_text(error)})
+                continue
+            if result is None:
+                break
+            if getattr(result, "pending", False):
+                awaiting.append(_Awaiting(entry, result))
+            else:
+                self._finish(
+                    msg,
+                    _transcription_payload(
+                        msg,
+                        result,
+                        text=result.text,
+                        transcription_id=getattr(result, "transcription_id", None),
+                        pending=False,
+                    ),
+                )
+
+        self.awaiting_all.extend(awaiting)
+        await self._wait_for_texts(awaiting)
+        await self._ask_again(awaiting)
+        self._settle(awaiting)
+
+    def settle_all(self) -> None:
+        """Look once more at every recording still pending: its text may have come
+        while a later round was running. Sends nothing."""
+        self._settle([item for item in self.awaiting_all if item.entry["message_id"] not in self.processed])
+
+    def _arrived_id(self, item: _Awaiting):
+        # The newest request's id first: after a repeated request the text can come
+        # under either of the two ids.
+        for transcription_id in reversed(item.transcription_ids):
+            if transcription_id in self.finished:
+                return transcription_id
+        return None
+
+    def _all_arrived(self, awaiting: list[_Awaiting]) -> bool:
+        return all(item.text is not None or self._arrived_id(item) is not None for item in awaiting)
+
+    async def _wait_for_texts(self, awaiting: list[_Awaiting]) -> None:
+        if not awaiting:
+            return
+        deadline = min(
+            max(item.sent_at for item in awaiting) + TRANSCRIPT_UPDATE_WAIT_SECONDS, self.end
+        )
+        while not self._all_arrived(awaiting):
+            left = deadline - _now()
+            if left <= 0:
+                break
+            self.arrived.clear()
+            try:
+                await asyncio.wait_for(self.arrived.wait(), left)
+            except asyncio.TimeoutError:
+                break
+
+    async def _ask_again(self, awaiting: list[_Awaiting]) -> None:
+        """One more request for every text that did not arrive: Telegram keeps it."""
+        for item in awaiting:
+            if self.stop_reason or self.quota_exhausted:
+                return
+            if item.text is not None or self._arrived_id(item) is not None:
+                continue  # came while an earlier request was in flight
+            msg = item.entry["msg"]
+            try:
+                result = await self._send(msg)
+            except Exception as error:
+                _reraise_session_error(error)
+                if _is_quota_error(error):
+                    if self._quota_certain(msg):
+                        self._quota_hit()
+                        return
+                    item.error = _quota_unclear_text()
+                    continue
+                # The first request went out and its text may still come: only a
+                # refusal that names this recording ends it. (A connection failure
+                # stops the run inside ``_send``; our own bug is logged, the
+                # recording stays pending.)
+                if isinstance(error, RPCError):
+                    item.error = _recording_error_text(error)
+                else:
+                    _log_unexpected("transcribe_voice_messages", error)
+                continue
+            if result is None:
+                return
+            if getattr(result, "pending", False):
+                item.add_response(result)
+            else:
+                item.result = result
+                item.text = result.text
+                item.final_id = getattr(result, "transcription_id", None)
+
+    def _settle(self, awaiting: list[_Awaiting]) -> None:
+        """Turn what is in flight into answer items: ready, or still pending."""
+        for item in awaiting:
+            msg = item.entry["msg"]
+            arrived = self._arrived_id(item) if item.text is None else None
+            if item.text is not None or arrived is not None:
+                text = item.text if item.text is not None else self.finished[arrived]
+                transcription_id = item.final_id if item.text is not None else arrived
+                self._finish(
+                    msg,
+                    _transcription_payload(
+                        msg,
+                        item.result,
+                        text=text,
+                        transcription_id=transcription_id,
+                        pending=False,
+                    ),
+                )
+                continue
+            if item.error is not None:
+                self._finish(msg, {**_message_head(msg), "error": item.error})
+                continue
+            candidates = [self.partial.get(i, "") for i in item.transcription_ids] + item.partials
+            # The prefix only grows: the longest is the latest (the last of equals).
+            partial_text = ""
+            for candidate in candidates:
+                if len(candidate) >= len(partial_text):
+                    partial_text = candidate
+            self.outcomes[msg.id] = _transcription_payload(
+                msg,
+                item.result,
+                text="",
+                transcription_id=item.transcription_ids[-1],
+                pending=True,
+                partial_text=partial_text,
+            )
+
+
+def _ru_plural(number: int, one: str, few: str, many: str) -> str:
+    if 11 <= number % 100 <= 14:
+        return many
+    if number % 10 == 1:
+        return one
+    if 2 <= number % 10 <= 4:
+        return few
+    return many
+
+
+def _wait_phrase(seconds: int) -> str:
+    """'около 40 секунд'; above 90 seconds - minutes, rounded up."""
+    if seconds > 90:
+        minutes = math.ceil(seconds / 60)
+        return f"около {minutes} {_ru_plural(minutes, 'минуту', 'минуты', 'минут')}"
+    seconds = max(seconds, 1)
+    return f"около {seconds} {_ru_plural(seconds, 'секунду', 'секунды', 'секунд')}"
+
+
+def _duration_phrase(seconds: float) -> str:
+    """'5 минут' / '100 секунд' for a limit in seconds."""
+    seconds = int(seconds)
+    if seconds >= 60 and seconds % 60 == 0:
+        minutes = seconds // 60
+        return f"{minutes} {_ru_plural(minutes, 'минута', 'минуты', 'минут')}"
+    return f"{seconds} {_ru_plural(seconds, 'секунда', 'секунды', 'секунд')}"
+
+
+LIMITS_READ_SECONDS = 5.0
+
+
+async def _free_duration_limit(cl, entries: list[dict], left: float) -> Optional[int]:
+    """Telegram's trial limit on a recording's length, when it is known and matters here.
+
+    ``left`` is what remains of the call's time: the read gets a few seconds of it
+    at most and is skipped when there is hardly any.
+    """
+    if not any(e["duration"] is not None for e in entries):
+        return None
+    timeout = min(LIMITS_READ_SECONDS, left - 1.0)
+    if timeout < 1.0:
+        return None
+    try:
+        return (await asyncio.wait_for(_get_trial_limits(cl), timeout=timeout))[1]
+    except asyncio.TimeoutError:
+        return None  # unknown for this call only: a slow read is not remembered
+    except Exception as error:
+        # Not knowing the limit is no reason to refuse; a dead session is.
+        _reraise_session_error(error)
+        return None
+
+
+def _records(number: int) -> str:
+    return f"{number} {_ru_plural(number, 'запись', 'записи', 'записей')}"
+
+
+def _incomplete_user_message(
+    ready: int,
+    failed: int,
+    remaining: int,
+    stop_reason: Optional[str],
+    retry_after: Optional[int],
+) -> str:
+    """What to tell the user when some recordings are not done yet.
+
+    ``failed`` are final refusals (too long, not transcribable...): they are named
+    apart and are not promised to be retried; only ``remaining`` can be continued.
+    """
+    head = f"Расшифровано {ready} из {ready + failed + remaining}."
+    if failed:
+        head += (
+            f" Не удалось расшифровать {_records(failed)} (у каждой в ответе указана причина): "
+            "повторять их не нужно."
+        )
+    rest = _records(remaining)
+    if stop_reason in ("flood_wait", "rate_limit") and retry_after is not None:
+        if stop_reason == "flood_wait":
+            why = "Telegram просит подождать"
+        else:
+            why = "Telegram ограничивает частоту таких запросов, нужно подождать"
+        return f"{head} {why} {_wait_phrase(retry_after)} — потом можно продолжить: осталось {rest}."
+    if stop_reason == "time_budget":
+        return f"{head} Не успел за один вызов: осталось {rest} — их следующим вызовом."
+    if stop_reason == "connection":
+        return (
+            f"{head} Связь с Telegram прервалась или Telegram временно не отвечает: "
+            f"осталось {rest}, их можно запросить следующим вызовом чуть позже."
+        )
+    return f"{head} Ещё {rest} Telegram не закончил расшифровывать — можно повторить вызов."
 
 
 @mcp.tool(
@@ -604,13 +1301,20 @@ async def check_transcription_access(account: str = None) -> str:
     on its own: it is only revealed in the response of an actual
     transcription attempt. Until this account has made one in this session,
     ``quota_known`` is ``false`` and only the global weekly ceiling is shown.
+    ``max_trial_duration_seconds`` is the length limit of the free trial only:
+    for a Premium account it is not a limit (Telegram does not publish theirs).
     """
     try:
         cl = get_client(account)
         await ensure_connected(cl)
 
         is_premium = await _get_is_premium(cl)
-        weekly_quota, max_trial_duration_seconds = await _get_trial_limits(cl)
+        try:
+            weekly_quota, max_trial_duration_seconds = await asyncio.wait_for(
+                _get_trial_limits(cl), timeout=10.0
+            )
+        except asyncio.TimeoutError:
+            weekly_quota = max_trial_duration_seconds = None
 
         result = {
             "is_premium": is_premium,
@@ -619,7 +1323,10 @@ async def check_transcription_access(account: str = None) -> str:
         }
 
         if is_premium:
-            result["note"] = "Premium account: no weekly quota or duration limit applies."
+            result["note"] = (
+                "Premium: недельной квоты нет. Предел длины записи Telegram не публикует: "
+                "записи до ~13 минут расшифровывались, но бывает отказ «запись слишком длинная»."
+            )
         else:
             state = _account_state(cl)
             trial_remains_num = state["trial_remains_num"]
@@ -665,19 +1372,38 @@ async def transcribe_voice_messages(
     request_timeout: int = DEFAULT_REQUEST_TIMEOUT,
     account: str = None,
 ) -> str:
-    """Transcribe Telegram voice and audio messages with Telegram's native API."""
+    """Transcribe Telegram voice, video-circle and audio messages with Telegram's native API.
+
+    Pass all the ids at once (up to 50): the server keeps the pace Telegram allows.
+    Answer fields: ``messages`` (one item per id; ``text`` is a finished transcript),
+    ``complete``, ``remaining_message_ids`` and ``next_call`` (what is left: call it
+    again). When the call stops early there is ``stopped_reason`` (``flood_wait``,
+    ``rate_limit``, ``time_budget`` or ``connection``), ``retry_after`` (seconds to wait before the
+    next call, when Telegram or the rate limit asks for it) and ``user_message``
+    (what to tell the user). An item with ``pending: true`` has an empty ``text``:
+    its ``partial_text`` is unfinished and must not be quoted as the transcript;
+    its id is in ``remaining_message_ids``. ``retry_count`` and ``retry_delay``
+    are obsolete and ignored.
+    """
     try:
         if not isinstance(message_ids, list) or not message_ids:
             return "message_ids must be a non-empty list of Telegram message IDs."
         if len(message_ids) > 50:
             return "message_ids is limited to 50 items per call."
 
-        retry_count = max(0, min(int(retry_count), 5))
-        retry_delay = max(0.0, min(float(retry_delay), 10.0))
         max_chunk_duration = max(1.0, min(float(max_chunk_duration), 3600.0))
         max_chunk_messages = max(1, min(int(max_chunk_messages), 50))
         max_runtime_seconds = max(10.0, min(float(max_runtime_seconds), 110.0))
         request_timeout = max(5.0, min(float(request_timeout), 60.0))
+
+        # The call ends at the earlier of our own limit and the host's: upstream
+        # cuts every tool off after TELEGRAM_TOOL_TIMEOUT_SECONDS (55 s by default)
+        # and everything done by then is lost. None means no such limit.
+        started_at = _now()
+        end = started_at + max_runtime_seconds
+        time_left = _runtime.tool_time_left()
+        if time_left is not None:
+            end = min(end, started_at + time_left - TOOL_TIME_MARGIN_SECONDS)
 
         cl = get_client(account)
         await ensure_connected(cl)
@@ -687,17 +1413,33 @@ async def transcribe_voice_messages(
         state = _account_state(cl)
         quota_remaining = None if is_premium else state["trial_remains_num"]
 
-        started_at = time.monotonic()
         items = []
         entries = []
+        parsed_ids = []  # (id as given, int or None); an id repeated in the input is kept once
+        seen_ids = set()
         for raw_message_id in message_ids:
             try:
                 message_id = int(raw_message_id)
             except (TypeError, ValueError):
+                parsed_ids.append((raw_message_id, None))
+                continue
+            if message_id not in seen_ids:
+                seen_ids.add(message_id)
+                parsed_ids.append((raw_message_id, message_id))
+        valid_ids = [message_id for _, message_id in parsed_ids if message_id is not None]
+        # One request for all the messages, not one per id (the time is the call's budget).
+        fetched = await cl.get_messages(entity, ids=valid_ids) if valid_ids else []
+        if not isinstance(fetched, list):
+            fetched = [fetched]
+        # By the id the message carries, never by position: Telegram may leave out an
+        # id it does not know, and everything after it would shift under another id.
+        fetched_by_id = {m.id: m for m in fetched if m}
+        for raw_message_id, message_id in parsed_ids:
+            if message_id is None:
                 items.append({"message_id": raw_message_id, "error": "message_id must be an integer."})
                 continue
 
-            msg = await cl.get_messages(entity, ids=message_id)
+            msg = fetched_by_id.get(message_id)
             if not msg:
                 items.append({"message_id": message_id, "error": "Message not found."})
                 continue
@@ -734,7 +1476,45 @@ async def transcribe_voice_messages(
                 }
             )
 
-        entries, skipped_quota_entries = _split_entries_by_quota(entries, quota_remaining)
+        chat_key = getattr(entity, "id", entity)
+        # A recording already asked for has had its free attempt: the quota cut does
+        # not apply to it (Telegram keeps the text, a repeat costs nothing).
+        known = [e for e in entries if _was_requested(cl, chat_key, e["message_id"])]
+        fresh = [e for e in entries if not _was_requested(cl, chat_key, e["message_id"])]
+        # A free account's recording longer than Telegram's trial limit is refused
+        # here, before the request: Telegram would answer it with the same "Premium
+        # required" as an empty quota, and the quota would be taken for spent.
+        limit = None if is_premium else await _free_duration_limit(cl, fresh, end - _now())
+        too_long = (
+            [e for e in fresh if e["duration"] is not None and e["duration"] > limit]
+            if limit is not None
+            else []
+        )
+        if too_long:
+            # The cached status may be old: Premium could have been bought since. Asked
+            # again once per call, and only when a refusal rests on it.
+            if await _refresh_is_premium(cl, max(1.0, min(LIMITS_READ_SECONDS, end - _now() - 1.0))):
+                is_premium = True
+                quota_remaining = None
+                too_long = []
+                limit = None  # a Premium account has no free limit
+        if too_long:
+            fresh = [e for e in fresh if e not in too_long]
+            for entry in too_long:
+                items.append(
+                    {
+                        **_message_head(entry["msg"]),
+                        "error": (
+                            "Запись длиннее, чем берёт бесплатная расшифровка Telegram "
+                            f"(предел — {_duration_phrase(limit)}); с Telegram Premium предел выше. "
+                            f"{_audio_advice()}"
+                        ),
+                    }
+                )
+        entries = [e for e in entries if e not in too_long]
+        allowed_fresh, skipped_quota_entries = _split_entries_by_quota(fresh, quota_remaining)
+        allowed_ids = {e["message_id"] for e in known} | {e["message_id"] for e in allowed_fresh}
+        entries = [e for e in entries if e["message_id"] in allowed_ids]
         for entry in skipped_quota_entries:
             items.append(
                 {
@@ -747,104 +1527,73 @@ async def transcribe_voice_messages(
             )
 
         chunks = _chunk_message_entries(entries, max_chunk_duration, max_chunk_messages)
-        processed_message_ids = []
-        stopped_before = None
-        quota_exhausted_mid_loop = False
-
-        for chunk_index, chunk in enumerate(chunks):
-            elapsed = time.monotonic() - started_at
-            if elapsed + min(request_timeout, 10.0) >= max_runtime_seconds:
-                stopped_before = chunk_index
-                break
-
-            for entry in chunk:
-                elapsed = time.monotonic() - started_at
-                if elapsed + min(request_timeout, 10.0) >= max_runtime_seconds:
-                    stopped_before = chunk_index
-                    break
-
-                if quota_exhausted_mid_loop:
-                    items.append(
-                        {
-                            "message_id": entry["message_id"],
-                            "sender": get_sender_name(entry["msg"]),
-                            "date": getattr(entry["msg"], "date", None),
-                            "media": entry["media"],
-                            "error": _quota_exhausted_message(state["trial_remains_until_date"]),
-                        }
-                    )
-                    continue
-
-                msg = entry["msg"]
-                try:
-                    payload = await _transcribe_one_message(
-                        cl, entity, msg, retry_count, retry_delay, request_timeout
-                    )
-                except asyncio.TimeoutError:
-                    payload = {
-                        "message_id": msg.id,
-                        "sender": get_sender_name(msg),
-                        "date": getattr(msg, "date", None),
-                        "media": _message_media_kind(msg),
-                        "duration": _message_media_duration(msg),
-                        "error": f"Telegram transcription request timed out after {request_timeout:.0f}s.",
-                    }
-                except PremiumAccountRequiredError:
-                    # Telegram's authoritative answer: no free attempts left (or this
-                    # message doesn't qualify). Record it so later calls in this
-                    # session skip straight to the quota message instead of retrying.
-                    state["trial_remains_num"] = 0
-                    payload = {
-                        "message_id": msg.id,
-                        "sender": get_sender_name(msg),
-                        "date": getattr(msg, "date", None),
-                        "media": _message_media_kind(msg),
-                        "duration": _message_media_duration(msg),
-                        "error": _quota_exhausted_message(state["trial_remains_until_date"]),
-                    }
-                    quota_exhausted_mid_loop = True
-
-                items.append(payload)
-                processed_message_ids.append(msg.id)
-
-            if stopped_before is not None:
-                break
-
-        remaining_message_ids = [
-            entry["message_id"]
-            for entry in entries
-            if entry["message_id"] not in set(processed_message_ids)
-        ]
-
-        return json.dumps(
-            {
-                "chat_id": chat_id,
-                "complete": not remaining_message_ids,
-                "processed_message_ids": processed_message_ids,
-                "remaining_message_ids": remaining_message_ids,
-                "chunk_count": len(chunks),
-                "elapsed_seconds": round(time.monotonic() - started_at, 3),
-                "messages": items,
-                "next_call": (
-                    {
-                        "chat_id": chat_id,
-                        "message_ids": remaining_message_ids,
-                        "retry_count": retry_count,
-                        "retry_delay": retry_delay,
-                        "max_chunk_duration": max_chunk_duration,
-                        "max_chunk_messages": max_chunk_messages,
-                        "max_runtime_seconds": max_runtime_seconds,
-                        "request_timeout": request_timeout,
-                        "account": account,
-                    }
-                    if remaining_message_ids
-                    else None
-                ),
-            },
-            ensure_ascii=False,
-            indent=2,
-            default=json_serializer,
+        # TranscribeAudioRequest goes through _call, which does not resolve a chat
+        # to an input peer the way `cl(request)` does.
+        peer = await cl.get_input_entity(entity)
+        run = _TranscriptionRun(
+            cl, peer, request_timeout=request_timeout, end=end, chat_key=chat_key, trial_limit=limit
         )
+        run.attach()
+        try:
+            for chunk in chunks:
+                if run.stop_reason:
+                    break
+                await run.run_round(chunk)
+            run.settle_all()
+        finally:
+            run.detach()
+
+        items.extend(
+            run.outcomes[entry["message_id"]]
+            for entry in entries
+            if entry["message_id"] in run.outcomes
+        )
+        processed_message_ids = [
+            entry["message_id"] for entry in entries if entry["message_id"] in run.processed
+        ]
+        remaining_message_ids = [
+            entry["message_id"] for entry in entries if entry["message_id"] not in run.processed
+        ]
+        # Counted over the answer itself: a ready text, a final refusal (too long,
+        # quota, ...), and what is left (a pending item has neither).
+        ready = sum(1 for item in items if "error" not in item and not item.get("pending"))
+        failed = sum(1 for item in items if "error" in item)
+
+        response = {
+            "chat_id": chat_id,
+            "complete": not remaining_message_ids,
+            "processed_message_ids": processed_message_ids,
+            "remaining_message_ids": remaining_message_ids,
+            "chunk_count": len(chunks),
+            "elapsed_seconds": round(_now() - started_at, 3),
+            "messages": items,
+            "next_call": (
+                {
+                    "chat_id": chat_id,
+                    "message_ids": remaining_message_ids,
+                    "max_chunk_duration": max_chunk_duration,
+                    "max_chunk_messages": max_chunk_messages,
+                    "max_runtime_seconds": max_runtime_seconds,
+                    "request_timeout": request_timeout,
+                    "account": account,
+                }
+                if remaining_message_ids
+                else None
+            ),
+        }
+        if remaining_message_ids and run.stop_reason:
+            response["stopped_reason"] = run.stop_reason
+            if run.retry_at is not None:
+                response["retry_after"] = run.retry_after
+        if remaining_message_ids:
+            response["user_message"] = _incomplete_user_message(
+                ready,
+                failed,
+                len(remaining_message_ids),
+                run.stop_reason,
+                response.get("retry_after"),
+            )
+        return json.dumps(response, ensure_ascii=False, indent=2, default=json_serializer)
     except Exception as exc:
         return log_and_format_error(
             "transcribe_voice_messages", exc, chat_id=chat_id, message_ids=message_ids
@@ -861,7 +1610,8 @@ async def _activate_reading_tools() -> str:
         mcp._tool_manager._tools.setdefault(name, tool)
     _HIDDEN_TOOLS.clear()
     # Connected and authorized by the login: not to be connected again.
-    for label in _runtime.clients:
+    for label, cl in _runtime.clients.items():
+        await _connections.load_folders(label, cl, install=True)
         _connections.mark_ready(label)
 
     # StringSession keeps no entity cache, so the first chat lookup would

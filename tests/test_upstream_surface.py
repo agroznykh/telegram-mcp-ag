@@ -58,6 +58,8 @@ EXPECTED_READ_ONLY_TOOLS = {
     "get_community_chats",
     "get_contact_chats",
     "get_contact_ids",
+    "get_post_comments",
+    "get_stories_feed",
     "get_custom_emoji_pack",
     "get_custom_emoji_packs",
     "get_direct_chat_by_contact",
@@ -104,6 +106,7 @@ EXPECTED_READ_ONLY_TOOLS = {
     "list_inline_buttons",
     "list_messages",
     "list_photos",
+    "list_stories",
     "list_topics",
     "preview_custom_emoji",
     "resolve_phone",
@@ -156,6 +159,23 @@ def test_file_tools_are_added_only_by_name():
     assert tools == set(EXPECTED_READ_ONLY_TOOLS) | {"download_media", "export_chat_history"}
 
 
+def test_download_story_is_added_by_name_only():
+    assert "download_story" not in set(_probe("read-only")["tools"])
+    tools = set(_probe("read-only+download_story")["tools"])
+    assert tools == set(EXPECTED_READ_ONLY_TOOLS) | {"download_story"}
+
+
+def test_set_chat_username_is_not_a_read_only_tool():
+    assert "set_chat_username" not in set(_probe("read-only")["tools"])
+
+
+def test_server_imports_with_allowed_folders_and_registers_the_read_tools():
+    # Only the import-time probe: it must not touch Telegram. That a real start
+    # connects no client is checked in test_lazy_connect.py.
+    probe = _probe("read-only", TELEGRAM_ALLOWED_FOLDERS="3")
+    assert set(probe["tools"]) == set(EXPECTED_READ_ONLY_TOOLS)
+
+
 def test_download_folder_is_set_up_only_when_a_file_tool_is_exposed(tmp_path):
     # A home of its own: loading the config writes the folder keys into it, and
     # a file shared with the next probe would carry them over.
@@ -165,11 +185,12 @@ def test_download_folder_is_set_up_only_when_a_file_tool_is_exposed(tmp_path):
         return _probe(mode, HOME=str(home), USERPROFILE=str(home))
 
     assert probe("read-only", "a")["roots"] is None
-    assert probe("all-download_media,export_chat_history", "b")["roots"] is None
+    assert probe("all-download_media,export_chat_history,download_story", "b")["roots"] is None
     assert probe("read-only+download_media", "c")["roots"]
     assert probe("all", "d")["roots"]
     assert probe("read-only+export_chat_history", "e")["roots"]
     assert probe("none+download_media", "f")["roots"]
+    assert probe("read-only+download_story", "g")["roots"]
 
 
 def test_read_only_is_the_default_when_the_mode_is_missing_or_blank(tmp_path):
@@ -248,3 +269,70 @@ def test_blank_session_lock_counts_as_unset():
 
 def test_session_lock_can_be_set_back_to_exclusive():
     assert _probe("read-only", TELEGRAM_SESSION_LOCK="exclusive")["lock"] == "exclusive"
+
+
+_FOLDER_NAMES_PROBE = """
+import json
+from telegram_mcp_ag import server, connections
+from telegram_mcp import folder_allowlist as folders
+names = ["_load_members", "_log_unreadable", "_generations", "_refreshing",
+         "_refresh_not_before", "_FOLDER_UPDATES", "refresh", "install", "is_configured", "allowed_chat_ids"]
+print(json.dumps({
+    "missing": [n for n in names if not hasattr(folders, n)],
+    "wrapped": getattr(folders._load_members, "_ag_watched", False),
+    "log": folders._log_unreadable.__name__,
+}))
+"""
+
+
+def test_folder_allowlist_names_we_wrap_exist_and_the_wrapper_is_installed():
+    # connections.py wraps upstream's private folder read and reads its state; a new
+    # pin that renames any of this must fail here, not silently at a user's chats.
+    env = {
+        **os.environ,
+        "TELEGRAM_API_ID": "1",
+        "TELEGRAM_API_HASH": "test-hash",
+        "TELEGRAM_SESSION_STRING": _dummy_session_string(),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", _FOLDER_NAMES_PROBE],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {
+        "missing": [],
+        "wrapped": True,
+        "log": "log_unreadable",
+    }
+
+
+_BREAKER_PROBE = """
+import json
+from telegram_mcp.floodgate import flood_breaker as fb
+b = fb.FloodCircuitBreaker()
+print(json.dumps({
+    "attrs": [n for n in ("_states", "_probe_in_flight", "_open_until") if not hasattr(b, n)],
+    "consts": [n for n in ("_HALF_OPEN", "_OPEN") if not hasattr(fb, n)],
+    "types": [type(b._states).__name__, type(b._probe_in_flight).__name__, type(b._open_until).__name__],
+}))
+"""
+
+
+def test_flood_breaker_private_names_we_use_exist():
+    # accounts.py gives a breaker trial back through these private names.
+    done = subprocess.run(
+        [sys.executable, "-c", _BREAKER_PROBE],
+        env={**os.environ},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {
+        "attrs": [],
+        "consts": [],
+        "types": ["dict", "set", "dict"],
+    }

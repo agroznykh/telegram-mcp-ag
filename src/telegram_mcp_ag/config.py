@@ -466,8 +466,9 @@ DEFAULT_EXPOSED_TOOLS = "read-only"
 DOWNLOAD_SUBDIR = "Telegram"
 DOWNLOAD_TOOL = "download_media"
 EXPORT_TOOL = "export_chat_history"
-# Tools that write files into the allowed folders; the read-only mode hides both.
-FILE_TOOLS = (DOWNLOAD_TOOL, EXPORT_TOOL)
+STORY_TOOL = "download_story"
+# Tools that write files into the allowed folders; the read-only mode hides all of them.
+FILE_TOOLS = (DOWNLOAD_TOOL, EXPORT_TOOL, STORY_TOOL)
 _DOWNLOADS_FOLDER_ID = "{374DE290-123F-4565-9164-39C4925E467B}"
 
 
@@ -597,8 +598,8 @@ def download_media_enabled(mode: Optional[str]) -> bool:
 def file_tools_enabled(mode: Optional[str]) -> bool:
     """Whether any tool that writes files into the allowed folders is registered.
 
-    ``download_media`` and ``export_chat_history`` both write only inside the
-    allowed roots, so the folders are set up when either one is exposed.
+    ``download_media``, ``export_chat_history`` and ``download_story`` write only
+    inside the allowed roots, so the folders are set up when any of them is exposed.
     """
     return any(tool_exposed(mode, tool) for tool in FILE_TOOLS)
 

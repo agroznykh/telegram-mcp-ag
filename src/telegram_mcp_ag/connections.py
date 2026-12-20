@@ -19,19 +19,27 @@ imported lazily: it must not be imported before ``server.py`` has put our
 import asyncio
 import sys
 import time
+import weakref
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Optional
 
+from telegram_mcp import folder_allowlist as _folders
 from telegram_mcp import runtime as _runtime
+from telethon import events as _events
 from telethon.errors.rpcerrorlist import (
     AuthKeyDuplicatedError,
     AuthKeyInvalidError,
     AuthKeyPermEmptyError,
     AuthKeyUnregisteredError,
     SessionExpiredError,
+    SessionPasswordNeededError,
     SessionRevokedError,
+    UserDeactivatedBanError,
+    UserDeactivatedError,
 )
+from telethon.errors.common import AuthKeyNotFound
+from telethon.errors.rpcbaseerrors import UnauthorizedError
 
 from telegram_mcp_ag import config as _config
 from telegram_mcp_ag import relogin as _relogin
@@ -54,6 +62,8 @@ RETRY_AFTER_SECONDS = 60.0
 REVOKED = "revoked"
 DUPLICATE = "duplicate"
 WRONG_ACCOUNT = "wrong_account"
+# The account itself is deleted or banned by Telegram: logging in again will not help.
+DEACTIVATED = "deactivated"
 TRANSIENT = "transient"
 
 # What Telegram answers for a session that is gone for good: revoked in
@@ -64,6 +74,10 @@ _REVOKED_ERRORS = (
     AuthKeyInvalidError,
     SessionExpiredError,
     AuthKeyPermEmptyError,
+    # Not AuthKeyNotFound (Telethon's own error for a 404 "the server does not know this
+    # key"): its docstring says the key may be forgotten temporarily or for good and it
+    # cannot be told which. Erasing the only session on a guess is irreversible, so it
+    # stays a transient failure (retry in 60 s).
 )
 
 # Label of the account the running call goes to (set by accounts.with_account).
@@ -115,7 +129,13 @@ def session_error_kind(error: BaseException) -> Optional[str]:
     """
     if isinstance(error, AuthKeyDuplicatedError):
         return DUPLICATE
+    if isinstance(error, (UserDeactivatedError, UserDeactivatedBanError)):
+        return DEACTIVATED
     if isinstance(error, _REVOKED_ERRORS):
+        return REVOKED
+    # Any other 401 means Telegram no longer accepts this session. Not the 2FA
+    # password prompt: that is a step of logging in, not a lost session.
+    if isinstance(error, UnauthorizedError) and not isinstance(error, SessionPasswordNeededError):
         return REVOKED
     return None
 
@@ -199,6 +219,13 @@ def lost_text(label: str, kind: str, deleted: bool = False) -> str:
     """
     if deleted:
         return _single_text()
+    if kind == DEACTIVATED:
+        others = " Сессии остальных аккаунтов не тронуты." if len(_runtime.clients) > 1 else ""
+        return (
+            f"Аккаунт Telegram `{_quoted(label)}` удалён или заблокирован самим Telegram: "
+            f"войти в него заново не получится.{others} Разбираться нужно с поддержкой "
+            "Telegram (telegram.org/support) — пересоздание сессии здесь не поможет."
+        )
     try:
         command = _relogin.instructions(label)
     except _config.ConfigError:
@@ -211,9 +238,36 @@ def lost_text(label: str, kind: str, deleted: bool = False) -> str:
     )
 
 
+def forgotten_key_text(label: Optional[str]) -> str:
+    """Telegram did not recognise the session key (``AuthKeyNotFound``).
+
+    Telethon cannot tell a temporary loss from a permanent one, so nothing is
+    erased and the kind stays transient; the user gets the way out in case it
+    does not pass. ``label`` is ``None`` when it is unknown whose session it is.
+    """
+    if label is None:
+        return (
+            "Telegram не узнал сессию одного из аккаунтов. Повторите запрос чуть позже; "
+            "если повторяется — войдите заново в этот аккаунт (вызовите инструмент чтения "
+            "по каждому аккаунту с параметром account — тот, что не узнан, назовёт себя). "
+            f"Команда входа заново: {_relogin.instructions()}"
+        )
+    try:
+        command = _relogin.instructions(label)
+    except _config.ConfigError:
+        command = _relogin.instructions()
+    return (
+        f"Telegram не узнал сессию аккаунта `{_quoted(label)}`. Повторите запрос чуть позже; "
+        f"если повторяется — войдите заново. После входа {_relogin.RESTART_CLIENT}. "
+        f"Войти заново в этот аккаунт: {command}"
+    )
+
+
 def unavailable_text(label: str, state: Failure) -> str:
     if state.final:
         return lost_text(label, state.kind, state.deleted)
+    if isinstance(state.error, AuthKeyNotFound):
+        return forgotten_key_text(label)
     return (
         f"Аккаунт `{_quoted(label)}` не подключился: не удалось связаться с Telegram. "
         "Повторите запрос чуть позже."
@@ -228,7 +282,8 @@ def _forget_dead_session(label: str, kind: str) -> bool:
     Returns whether the session really was removed from config.env (a read-only
     file, or a session that lives in the client's own environment, leaves it).
     """
-    if not is_single() or kind == WRONG_ACCOUNT:
+    # Only a session that is certainly dead: a transient failure must never erase it.
+    if not is_single() or kind not in (REVOKED, DUPLICATE):
         return False
     try:
         return _config.clear_session(label=label)
@@ -307,6 +362,152 @@ async def _release(label: str, client) -> None:
         pass
 
 
+# How long a call waits for the background read of folders before going on. The read
+# is not cut off; until it ends the chats of the folders stay closed (fail closed).
+# Short on purpose: a normal read is one request (well under a second), and a read
+# held by a FloodWait must not hold the call (see Р-18).
+FOLDERS_WAIT_SECONDS = 5.0
+
+# Accounts whose folders of TELEGRAM_ALLOWED_FOLDERS are not (yet) loaded: the read is
+# running, or it failed (flood wait, RPC error, network), or it was superseded by a
+# newer one. Upstream keeps such an account closed (no chat through a folder) and
+# never retries by itself, so the retry is ours.
+_folders_pending: set[str] = set()
+# Clients that already got upstream's handler of folder updates from `install`.
+# Weak: the entry goes with the client (upstream does the same for its phone locks).
+_folder_handlers: "weakref.WeakSet[object]" = weakref.WeakSet()
+# The one background read per account. Strong references: the loop holds tasks weakly.
+_folder_tasks: dict[str, "asyncio.Task[None]"] = {}
+# Set by the watcher below while one read runs: [upstream logged it as unreadable].
+_folder_read: ContextVar[Optional[list]] = ContextVar("folder_read", default=None)
+
+
+def _watch_folder_reads() -> None:
+    """Wrap upstream's read of folders (once) to learn whether it really succeeded.
+
+    ``refresh`` swallows every failure and an empty set is also a valid result, so
+    the only sign of a failed read is upstream's ``_log_unreadable`` call. And
+    ``_load_members`` returns silently, without storing anything, when a newer read
+    was started meanwhile (its generation moved on). The wrapper therefore marks the
+    account pending *before* the read and clears it only if the read was not logged
+    as unreadable and was still the current generation when it ended. A cancelled
+    read leaves the mark, so the retry picks it up. Private upstream names: pinned
+    by SHA, covered by tests.
+    """
+    if getattr(_folders._load_members, "_ag_watched", False):
+        return
+    original_load = _folders._load_members
+    original_log = _folders._log_unreadable
+
+    def log_unreadable() -> None:
+        box = _folder_read.get()
+        if box is not None:
+            box[0] = True
+        original_log()
+
+    async def load_members(label, client) -> None:
+        box = [False]
+        token = _folder_read.set(box)
+        _folders_pending.add(label)
+        # The original takes the next generation before its first await.
+        mine = _folders._generations.get(label, 0) + 1
+        try:
+            await original_load(label, client)
+        finally:
+            _folder_read.reset(token)
+        if not box[0] and _folders._generations.get(label) == mine:
+            _folders_pending.discard(label)
+
+    load_members._ag_watched = True  # type: ignore[attr-defined]
+    _folders._log_unreadable = log_unreadable
+    _folders._load_members = load_members
+
+
+_watch_folder_reads()
+
+
+def _folder_task_done(label: str, task: "asyncio.Task[None]") -> None:
+    if _folder_tasks.get(label) is task:
+        del _folder_tasks[label]
+    if task.cancelled():
+        return
+    error = task.exception()  # also marks it retrieved
+    if error is not None:
+        _folders_pending.add(label)
+        print(f"Folders of '{label}' not loaded: {type(error).__name__}", file=sys.stderr)
+
+
+def _start_folders(label: str, client, install: bool) -> Optional["asyncio.Task[None]"]:
+    """The background read of the account's folders: the running one, or a new one."""
+    task = _folder_tasks.get(label)
+    if task is not None and not task.done():
+        if install and client not in _folder_handlers:
+            # A read is already running (no second one), but the handler of folder
+            # updates is still owed: what upstream's ``install`` would have attached.
+            _folder_handlers.add(client)
+
+            async def on_folder_update(update) -> None:
+                await _folders.refresh(label, client)
+
+            client.add_event_handler(
+                on_folder_update, _events.Raw(types=_folders._FOLDER_UPDATES)
+            )
+        return task
+    if install and client not in _folder_handlers:
+        _folder_handlers.add(client)
+        coro = _folders.install(label, client)
+    else:
+        coro = _folders.refresh(label, client)
+    task = asyncio.ensure_future(coro)
+    _folder_tasks[label] = task
+    task.add_done_callback(lambda done, label=label: _folder_task_done(label, done))
+    return task
+
+
+async def _wait_folders(task: "asyncio.Task[None]") -> None:
+    # ``wait`` neither raises the task's outcome nor cancels it on timeout or when
+    # the caller is cancelled: the read goes on in the background.
+    await asyncio.wait({task}, timeout=FOLDERS_WAIT_SECONDS)
+
+
+async def load_folders(label: str, client, *, install: bool = False) -> None:
+    """Start reading the folders of TELEGRAM_ALLOWED_FOLDERS for a just connected account.
+
+    Upstream's ``_main`` reads them at start, when nothing is connected here, so
+    that read fails and leaves the account with no allowed chat (fail closed).
+    In the normal mode upstream's ``install`` has attached the handler of folder
+    updates already (it needs no connection), so only the read is repeated.
+    After a login in the chat the server never ran ``_main``: there nothing is
+    attached, so ``install=True`` attaches it (once per client) and reads.
+    The read runs as a background task, one per account; the caller waits for it
+    at most :data:`FOLDERS_WAIT_SECONDS`. Until it ends the folder chats stay
+    closed. A failed read is retried by :func:`retry_folders`; it never fails the
+    connection.
+    """
+    if not _folders.is_configured():
+        return
+    await _wait_folders(_start_folders(label, client, install))
+
+
+async def retry_folders(label: str) -> None:
+    """Start the read again if the last one failed, without a storm of requests.
+
+    Skipped while a read is in flight (no waiting on it either: a read held by a
+    FloodWait must not slow every call) and until upstream's own earliest time of
+    the next read (a FloodWait seconds, at least a second apart).
+    """
+    if label not in _folders_pending or not _folders.is_configured():
+        return
+    client = _runtime.clients.get(label)
+    if client is None or _folders._refreshing.get(label):
+        return
+    if label in _folder_tasks:
+        return
+    if time.monotonic() < _folders._refresh_not_before.get(label, 0.0):
+        return
+    await _wait_folders(_start_folders(label, client, False))
+
+
 async def _connect(label: str, client) -> None:
     """The one connecting task of an account. Never raises: it records the outcome."""
     from telegram_mcp import runner
@@ -327,6 +528,7 @@ async def _connect(label: str, client) -> None:
             return
         mark_lost(label, exc, _connect_error_kind(exc))
         return
+    await load_folders(label, client)
     _failures.pop(label, None)
     _ready.add(label)
     _warm_up(label, client)
@@ -339,6 +541,7 @@ async def ensure_account_ready(label: str) -> Optional[str]:
     unavailable, or still connecting after :data:`CONNECT_WAIT_SECONDS`.
     """
     if label in _ready:
+        await retry_folders(label)
         return None
     client = _runtime.clients.get(label)
     if client is None:

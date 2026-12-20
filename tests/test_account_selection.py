@@ -534,3 +534,194 @@ print(json.dumps({
         "in_flight_plain": "text",
         "allowed": "ok",
     }
+
+
+# The check may grant the breaker's single trial; a call that leaves before it
+# reaches Telegram (cancelled while the account connects, account unavailable)
+# has to give it back, or the tool answers "retry in 2 s" until a restart.
+_TRIAL = """
+from telegram_mcp_ag import accounts, connections
+
+KEY = ("probe", "work")
+
+def open_breaker_with_elapsed_cooldown():
+    gate, breaker = runtime._floodgate()
+    breaker.record_flood("probe", "work", retry_after_sec=100000)
+    breaker._open_until[KEY] = -1.0   # the cooldown is over: the next check grants the trial
+    return breaker
+
+def state(breaker):
+    return {"state": breaker._states.get(KEY), "in_flight": KEY in breaker._probe_in_flight}
+
+def next_check_grants(breaker):
+    try:
+        breaker.check("probe", "work")
+    except Exception as exc:
+        return type(exc).__name__
+    return "granted"
+
+@accounts.with_account(readonly=True)
+async def probe(account=None):
+    return "ok"
+"""
+
+
+def test_trial_is_given_back_when_the_call_is_cancelled_while_the_account_connects():
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    breaker = open_breaker_with_elapsed_cooldown()
+    waiting = asyncio.Event()
+    async def slow(label):
+        await waiting.wait()
+    connections.ensure_account_ready = slow
+    task = asyncio.ensure_future(probe(account="work"))
+    await asyncio.sleep(0.1)
+    during = state(breaker)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    after = state(breaker)
+    return {"during": during, "after": after, "next": next_check_grants(breaker)}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["during"] == {"state": "half_open", "in_flight": True}
+    # Not closed: nothing reached Telegram, so nothing proves it works again.
+    assert result["after"] == {"state": "open", "in_flight": False}
+    assert result["next"] == "granted"
+
+
+def test_trial_is_given_back_when_the_account_is_unavailable():
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    breaker = open_breaker_with_elapsed_cooldown()
+    async def lost(label):
+        return "Account is not available"
+    connections.ensure_account_ready = lost
+    out = await probe(account="work")
+    return {"out": out, "after": state(breaker), "next": next_check_grants(breaker)}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["out"] == "Account is not available"
+    assert result["after"] == {"state": "open", "in_flight": False}
+    assert result["next"] == "granted"
+
+
+def test_trial_that_reached_telegram_is_still_settled_by_the_call_and_a_closed_breaker_is_untouched():
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    breaker = open_breaker_with_elapsed_cooldown()
+    out = await probe(account="work")
+    done = state(breaker)
+    # A breaker that is closed holds no trial: leaving early must not touch it.
+    async def lost(label):
+        return "Account is not available"
+    connections.ensure_account_ready = lost
+    breaker.reset()
+    breaker.record_flood("probe", "work")
+    before = dict(breaker._fails)
+    await probe(account="work")
+    return {"out": out, "done": done, "fails_kept": breaker._fails == before}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["out"] == "ok"
+    assert result["done"] == {"state": "closed", "in_flight": False}
+    assert result["fails_kept"] is True
+
+
+def test_trial_of_another_call_is_not_taken_back_by_a_call_that_never_held_it():
+    # X passes the check while the breaker is closed (no trial), waits for the
+    # account; meanwhile the breaker opens and Z is granted the single trial.
+    # X leaving must not release Z's trial, or W would get a second one.
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    gate, breaker = runtime._floodgate()
+    waiting = asyncio.Event()
+    async def slow(label):
+        await waiting.wait()
+    connections.ensure_account_ready = slow
+    x = asyncio.ensure_future(probe(account="work"))
+    await asyncio.sleep(0.1)
+    breaker = open_breaker_with_elapsed_cooldown()
+    z = asyncio.ensure_future(probe(account="work"))
+    await asyncio.sleep(0.1)
+    z_has_trial = state(breaker)
+    x.cancel()
+    try:
+        await x
+    except asyncio.CancelledError:
+        pass
+    after_x = state(breaker)
+    w = await probe(account="work")
+    waiting.set()
+    z_out = await z
+    return {"z": z_has_trial, "after_x": after_x, "w": "Rate limit exceeded" in w, "z_out": z_out}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["z"] == {"state": "half_open", "in_flight": True}
+    assert result["after_x"] == {"state": "half_open", "in_flight": True}
+    assert result["w"] is True
+    assert result["z_out"] == "ok"
+
+
+def test_trial_is_given_back_after_a_trial_that_flooded_left_its_key_behind():
+    # Upstream keeps the key in _probe_in_flight when the trial floods (OPEN):
+    # that leftover is not a held trial, so the next call is granted its own trial
+    # and must give it back when it leaves early.
+    script = (
+        _PREAMBLE
+        + _TRIAL
+        + """
+async def main():
+    breaker = open_breaker_with_elapsed_cooldown()
+    breaker.check("probe", "work")                       # trial granted to someone
+    breaker.record_flood("probe", "work", retry_after_sec=100000)   # ... and it flooded
+    breaker._open_until[KEY] = -1.0                      # cooldown over again
+    left = state(breaker)
+    waiting = asyncio.Event()
+    async def slow(label):
+        await waiting.wait()
+    connections.ensure_account_ready = slow
+    task = asyncio.ensure_future(probe(account="work"))
+    await asyncio.sleep(0.1)
+    during = state(breaker)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    return {"left": left, "during": during, "after": state(breaker), "next": next_check_grants(breaker)}
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    result = _run(script)
+    assert result["left"] == {"state": "open", "in_flight": True}
+    assert result["during"] == {"state": "half_open", "in_flight": True}
+    assert result["after"] == {"state": "open", "in_flight": False}
+    assert result["next"] == "granted"

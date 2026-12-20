@@ -38,11 +38,11 @@ install.ps1       # установщик для Windows
 
 1. **Read-only по умолчанию.** `TELEGRAM_EXPOSED_TOOLS=read-only`. Отправка сообщений
    и любые изменяющие действия не включаются без явного решения: сессия Telegram
-   равна полному доступу к аккаунту пользователя. `download_media` и
-   `export_chat_history` (пишут файлы на диск пользователя, в Telegram ничего не
+   равна полному доступу к аккаунту пользователя. `download_media`,
+   `export_chat_history` и `download_story` (пишут файлы на диск пользователя, в Telegram ничего не
    меняют) включаются только вручную, например значением
-   `read-only+download_media,export_chat_history`; установщики это значение не
-   трогают.
+   `read-only+download_media,export_chat_history,download_story`; установщики это
+   значение не трогают.
 2. **Секреты только в `~/telegram-mcp-ag/config.env`** с правами `600`. Никогда —
    в конфигах клиентов (`.mcp.json`, `.codex/config.toml`), потому что их случайно
    коммитят. В репозиторий не попадает ничего, кроме `*.example`.
