@@ -341,10 +341,15 @@ log_and_format_error = _patch_log_and_format_error()
 #   view_video            needs ffmpeg on the user's machine and transcribes the sound
 #                         with upstream's engine, past the quota check of ours.
 #   prepare_upload        an upload URL for a client on another machine; works only
-#                         with the HTTP transport. Stays hidden there too: files of a
-#                         remote client are not part of the server mode.
+#                         with the HTTP transport, so over stdio it is useless and hidden.
+#                         In the HTTP mode it is NOT hidden by us (see
+#                         `_hidden_upstream_tools`): a cloud client needs it to send a
+#                         file, and `TELEGRAM_EXPOSED_TOOLS` decides as for any tool --
+#                         it has no readOnlyHint, so `read-only` still drops it.
 #   prepare_media_stream  a one-use bearer for streaming a video or voice to a local
-#                         importer; hidden in the HTTP mode as well, like prepare_upload.
+#                         importer. Hidden in every mode: upstream's `_local()` refuses
+#                         requests that came through a proxy and it needs a file grant
+#                         from the operator, so a cloud client cannot use it.
 _HIDDEN_UPSTREAM_TOOLS = frozenset(
     {
         "transcribe_voice",
@@ -358,11 +363,19 @@ _HIDDEN_UPSTREAM_TOOLS = frozenset(
 )
 
 
+def _hidden_upstream_tools() -> frozenset:
+    """The tools we do not serve in the current transport (read at call time)."""
+    if _serve_mode.is_http():
+        return _HIDDEN_UPSTREAM_TOOLS - {"prepare_upload"}
+    return _HIDDEN_UPSTREAM_TOOLS
+
+
 def _check_accounts_wrapped() -> None:
+    hidden = _hidden_upstream_tools()
     tools = [
         tool
         for tool in [*mcp._tool_manager.list_tools(), *_HIDDEN_TOOLS.values()]
-        if tool.name not in _HIDDEN_UPSTREAM_TOOLS
+        if tool.name not in hidden
     ]
     try:
         _accounts.ensure_all_wrapped(tools)
@@ -390,7 +403,7 @@ def _patch_apply_exposed_tools_mode():
         _check_accounts_wrapped()
         result = original(*args, **kwargs)
         registered = {tool.name for tool in mcp._tool_manager.list_tools()}
-        for name in sorted(_HIDDEN_UPSTREAM_TOOLS & registered):
+        for name in sorted(_hidden_upstream_tools() & registered):
             mcp._tool_manager.remove_tool(name)
         return result
 

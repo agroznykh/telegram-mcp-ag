@@ -322,7 +322,7 @@ def test_http_tool_list_is_the_same_as_in_stdio(tmp_path):
     for name in ("transcribe_voice_messages", "check_transcription_access", "list_accounts"):
         assert name in out["listed"]
     for hidden in ("prepare_upload", "prepare_media_stream", "transcribe_voice", "open_photo"):
-        assert hidden not in out["listed"]
+        assert hidden not in out["listed"]  # read-only: prepare_upload has no readOnlyHint
     # read-only by default: nothing that sends or changes
     assert "send_message" not in out["listed"]
 
@@ -373,3 +373,56 @@ def test_dead_session_texts_in_stdio_are_as_before(tmp_path):
     assert "перезапустите MCP-клиент" in texts["revoked"]
     for key, text in texts.items():
         assert "перезапустите службу" not in text, key
+
+
+# --- tools that depend on the transport -------------------------------------
+
+_LISTED = """
+import json
+
+from telegram_mcp_ag import server
+
+server._runtime._apply_exposed_tools_mode()
+print(json.dumps(sorted(t.name for t in server.mcp._tool_manager.list_tools())))
+"""
+
+
+def _listed(tmp_path, **extra) -> list:
+    done = _run(_LISTED, _env(tmp_path, **extra))
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+_HTTP = {"MCP_TRANSPORT": "http", "TELEGRAM_MCP_HTTP_TOKEN": GOOD_KEY}
+
+
+def test_prepare_upload_is_hidden_in_stdio_in_every_mode(tmp_path):
+    assert "prepare_upload" not in _listed(tmp_path)
+    assert "prepare_upload" not in _listed(tmp_path, TELEGRAM_EXPOSED_TOOLS="all")
+
+
+def test_prepare_upload_in_http_follows_the_exposed_tools_mode(tmp_path):
+    assert "prepare_upload" not in _listed(tmp_path, **_HTTP)
+    assert "prepare_upload" in _listed(tmp_path, TELEGRAM_EXPOSED_TOOLS="all", **_HTTP)
+    allowlisted = _listed(tmp_path, TELEGRAM_EXPOSED_TOOLS="read-only+prepare_upload", **_HTTP)
+    assert "prepare_upload" in allowlisted
+
+
+def test_prepare_media_stream_is_hidden_everywhere(tmp_path):
+    for extra in ({}, _HTTP):
+        assert "prepare_media_stream" not in _listed(
+            tmp_path, TELEGRAM_EXPOSED_TOOLS="all", **extra
+        )
+
+
+def test_http_starts_with_media_links_configured(tmp_path):
+    roots = tmp_path / "files"
+    done = _start(
+        tmp_path,
+        TELEGRAM_MEDIA_BASE_URL="https://example.invalid",
+        TELEGRAM_ALLOWED_ROOTS=str(roots),
+        **_HTTP,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "runner-called True" in done.stdout
+    assert GOOD_KEY not in _all_output(done)
