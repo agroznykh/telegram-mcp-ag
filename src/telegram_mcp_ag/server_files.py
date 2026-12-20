@@ -18,7 +18,7 @@ import logging
 import os
 import shutil
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Iterable, List, Optional
 
 logger = logging.getLogger("telegram_mcp_ag.server_files")
@@ -32,13 +32,13 @@ MAX_AGE_SECONDS = 2 * 3600
 CLEANUP_INTERVAL_SECONDS = 3600
 
 # Upload quota. Upstream caps one file at 200 MiB; these cap the folder.
-# 1 GiB on disk: five files of the largest size, far more than the usual photos,
-# voice notes and documents a chat client sends, while a leaked or abused link
-# cannot fill the disk of a small server. The slot limit: every link lives an
-# hour, 20 per hour is a busy day of manual use; a slot that nobody filled takes
-# no disk space but would otherwise be free to mint without end. The check is
-# made before a slot is handed out, so the folder can overshoot by one file
-# (up to 200 MiB): accepted, the limit is for abuse, not exact accounting.
+# A link is minted before any bytes arrive (the slot folder appears on the PUT),
+# so the 1 GiB check sees only what is on disk at the moment a link is issued.
+# The real bound is therefore the number of links: 20 per hour, each up to
+# 200 MiB, about 4 GiB in the worst hour; the two-hour cleanup removes it. The
+# owner accepts this rather than restricting everyday use: the limits are against
+# abuse, not exact accounting. A slot nobody filled takes no disk space but
+# still counts against the 20.
 MAX_UPLOAD_BYTES = 1024**3
 MAX_LIVE_SLOTS = 20
 SLOT_LIFETIME_SECONDS = 3600
@@ -115,7 +115,7 @@ def upload_quota_problem(root: Optional[Path], now: Optional[float] = None) -> O
     if root is None:
         return None
     now = time.time() if now is None else now
-    sweep_old_files(root, now)
+    sweep_old_files(root, now, uploads_only=True)
     _issued[:] = [t for t in _issued if now - t < SLOT_LIFETIME_SECONDS]
     used, folders = _disk_usage(root / UPLOAD_SUBDIR)
     if used >= MAX_UPLOAD_BYTES:
@@ -143,60 +143,129 @@ def _reset_for_tests() -> None:
 # --- cleanup ------------------------------------------------------------------
 
 
-def _remove(entry: Path) -> None:
+def _unlink_link_or_file(path: Path) -> None:
     try:
-        if entry.is_symlink():
-            entry.unlink(missing_ok=True)  # the link itself; its target is never touched
-        elif entry.is_dir():
-            if _is_link(entry):  # a Windows junction
-                entry.rmdir()
-            else:
-                shutil.rmtree(entry)
+        if _is_link(path) and not path.is_symlink():  # a Windows junction
+            path.rmdir()
         else:
-            entry.unlink(missing_ok=True)
+            path.unlink(missing_ok=True)  # a file, or the link itself (never its target)
     except FileNotFoundError:
         pass
     except OSError as error:
-        logger.warning("Не удалось удалить %s: %s", entry, error)
+        logger.warning("Не удалось удалить %s: %s", path, error)
+
+
+def _older(path, cutoff: float) -> bool:
+    try:
+        return os.lstat(path).st_mtime < cutoff
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        logger.warning("Не удалось проверить %s: %s", path, error)
+        return False
+
+
+def _sweep_folder(folder: Path, cutoff: float) -> None:
+    """Per-file: delete files and links older than the cutoff, then folders left empty.
+
+    A folder is removed only when it is itself older than the cutoff (judged
+    before its content was touched), so one just created is kept. Links and
+    junctions are never entered; the link itself is deleted when it is old.
+    """
+    try:
+        if _is_link(folder) or not folder.is_dir():
+            return
+    except OSError as error:
+        logger.warning("Не удалось прочитать %s: %s", folder, error)
+        return
+    stale_dirs = []
+    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False, onerror=None):
+        here = Path(dirpath)
+        if here != folder and _older(here, cutoff):
+            stale_dirs.append(here)
+        for name in list(dirnames):
+            child = here / name
+            if _is_link(child):
+                dirnames.remove(name)
+                if _older(child, cutoff):
+                    _unlink_link_or_file(child)
+        for name in filenames:
+            child = here / name
+            if _older(child, cutoff):
+                _unlink_link_or_file(child)
+    for stale in reversed(stale_dirs):  # deepest first
+        try:
+            stale.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:  # not empty: something fresh is inside
+            pass
 
 
 def sweep_old_files(
     root: Path,
     now: Optional[float] = None,
     download_subdir: str = DEFAULT_DOWNLOAD_SUBDIR,
+    uploads_only: bool = False,
 ) -> None:
-    """Delete entries of ``<root>/uploads`` and ``<root>/downloads`` not changed for two hours.
+    """Delete what has not changed for two hours in ``<root>/uploads`` and ``<root>/<download_subdir>``.
 
-    Only direct entries of those two folders are looked at, by their own mtime
-    (``lstat``: a link counts as itself). A folder that is itself a link is left
-    alone. Any error is logged and the sweep goes on.
+    Judged per file (``lstat`` mtime), so a folder with fresh files inside survives.
+    Never leaves those two folders. Any error is logged and the sweep goes on.
+    ``download_subdir`` must be a plain folder name (checked at start); anything
+    else is skipped rather than guessed.
     """
     now = time.time() if now is None else now
     cutoff = now - MAX_AGE_SECONDS
-    name = download_subdir if _plain_name(download_subdir) else DEFAULT_DOWNLOAD_SUBDIR
-    for sub in (UPLOAD_SUBDIR, name):
-        folder = root / sub
-        try:
-            if _is_link(folder) or not folder.is_dir():
-                continue
-            entries = list(folder.iterdir())
-        except OSError as error:
-            logger.warning("Не удалось прочитать %s: %s", folder, error)
-            continue
-        for entry in entries:
-            try:
-                if os.lstat(entry).st_mtime >= cutoff:
-                    continue
-            except FileNotFoundError:
-                continue
-            except OSError as error:
-                logger.warning("Не удалось проверить %s: %s", entry, error)
-                continue
-            _remove(entry)
+    subs = [UPLOAD_SUBDIR]
+    if not uploads_only and plain_name(download_subdir) and download_subdir != UPLOAD_SUBDIR:
+        subs.append(download_subdir)
+    for sub in subs:
+        _sweep_folder(root / sub, cutoff)
 
 
-def _plain_name(value: str) -> bool:
-    return bool(value) and value not in (".", "..") and "/" not in value and "\\" not in value
+def plain_name(value: str) -> bool:
+    """A single file or folder name: no separators, no drive, no ``:`` (Windows ``D:x``)."""
+    if not value or value in (".", ".."):
+        return False
+    if "/" in value or "\\" in value or ":" in value:
+        return False
+    return not PureWindowsPath(value).drive
+
+
+def download_folder_problem(first_root: Optional[Path], subdir: str) -> Optional[str]:
+    """Why downloads cannot be kept in a folder of their own (so cleanup would be unsafe)."""
+    if not plain_name(subdir):
+        return (
+            f"TELEGRAM_DOWNLOAD_SUBDIR=\"{subdir}\" не годится: в серверном режиме это должно быть "
+            "простое имя папки внутри папки для файлов (по умолчанию downloads)."
+        )
+    if first_root is not None and first_root.name.lower() in (subdir.lower(), UPLOAD_SUBDIR):
+        return (
+            f"первая папка для файлов называется {first_root.name}, как папка скачанных файлов: "
+            "апстрим тогда пишет прямо в неё, а очистка раз в 2 часа тронула бы весь её "
+            "каталог. Назовите папку для файлов иначе или задайте другое "
+            "TELEGRAM_DOWNLOAD_SUBDIR."
+        )
+    return None
+
+
+def confined_download_path(
+    raw_path: Optional[str], default_filename: str, root: Optional[Path], subdir: str
+) -> Optional[str]:
+    """Where a download named ``raw_path`` goes: always straight into ``<root>/<subdir>``.
+
+    Only the last component of the name the client gave is kept; directories are
+    dropped, so nothing lands where the cleanup never looks. No name -> ``None``
+    (upstream's own default lands in the same folder). Without a root there is
+    nothing to confine: upstream answers that no folder is configured.
+    """
+    if root is None or not raw_path or not raw_path.strip():
+        return raw_path
+    name = Path(raw_path.strip().replace("\\", "/")).name
+    if not plain_name(name):
+        name = Path(default_filename.replace("\\", "/")).name
+    return str(root / subdir / name)
 
 
 async def cleanup_loop(get_root, get_subdir, interval: float = CLEANUP_INTERVAL_SECONDS) -> None:

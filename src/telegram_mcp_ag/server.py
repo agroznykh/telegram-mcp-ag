@@ -1761,7 +1761,8 @@ def _first_server_folder() -> Optional[Path]:
 
 
 def _download_subdir() -> str:
-    return (os.environ.get("TELEGRAM_DOWNLOAD_SUBDIR") or _runtime.DEFAULT_DOWNLOAD_SUBDIR or "").strip()
+    """The folder name upstream uses for downloads (it reads the variable at call time)."""
+    return os.environ.get("TELEGRAM_DOWNLOAD_SUBDIR", _runtime.DEFAULT_DOWNLOAD_SUBDIR).strip()
 
 
 def _limit_prepare_upload() -> None:
@@ -1773,7 +1774,9 @@ def _limit_prepare_upload() -> None:
 
     @functools.wraps(original)
     async def limited(filename: str) -> str:
-        problem = _server_files.upload_quota_problem(_first_server_folder())
+        problem = await asyncio.to_thread(
+            _server_files.upload_quota_problem, _first_server_folder()
+        )
         if problem:
             return problem
         result = await original(filename)
@@ -1782,6 +1785,31 @@ def _limit_prepare_upload() -> None:
         return result
 
     tool.fn = limited
+
+
+def _confine_downloads_to_folder() -> None:
+    """HTTP: every file the server writes for the client lands in ``<first folder>/<subdir>``.
+
+    Upstream resolves a client-given ``file_path`` / ``output_path`` to any place
+    inside the folder, where the two-hour cleanup would never look. Here only the
+    last component of the name is kept. The resolver is imported by value into the
+    tool modules, so every module holding it is patched (the second call of a
+    download, with an absolute path already in the folder, passes through).
+    """
+    original = _runtime._resolve_writable_file_path
+
+    async def confined(*, raw_path, default_filename, ctx, tool_name):
+        raw = _server_files.confined_download_path(
+            raw_path, default_filename, _first_server_folder(), _download_subdir()
+        )
+        return await original(
+            raw_path=raw, default_filename=default_filename, ctx=ctx, tool_name=tool_name
+        )
+
+    for module in list(sys.modules.values()):
+        if getattr(module, "__name__", "").startswith("telegram_mcp.") or module is _runtime:
+            if getattr(module, "_resolve_writable_file_path", None) is original:
+                module._resolve_writable_file_path = confined
 
 
 def _run_cleanup_with_server() -> None:
@@ -1812,6 +1840,17 @@ def _prepare_http_files_and_events() -> None:
     if problem:
         print(f"telegram-mcp-ag: {problem}", file=sys.stderr)
         sys.exit(1)
+    if not (os.environ.get("TELEGRAM_DOWNLOAD_SUBDIR") or "").strip():
+        # Blank means "not set" (invariant 7); upstream would read it as "the folder itself".
+        # Set, not popped: upstream's own default was read at import, from the blank value.
+        os.environ["TELEGRAM_DOWNLOAD_SUBDIR"] = "downloads"
+    roots = _raw_allowed_roots(sys.argv[1:])
+    first = _server_files._resolved(roots[0]) if roots else None
+    problem = _server_files.download_folder_problem(first, _download_subdir())
+    if problem:
+        print(f"telegram-mcp-ag: {problem}", file=sys.stderr)
+        sys.exit(1)
+    _confine_downloads_to_folder()
     if _serve_mode.events_off_by_default():
         # Upstream read the variable when it was imported, i.e. before the mode was known.
         from telegram_mcp.tools import events as _upstream_events

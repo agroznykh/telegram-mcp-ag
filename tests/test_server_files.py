@@ -41,6 +41,7 @@ def _slot(root: Path, name: str, size: int, age: float, sub: str = "uploads") ->
     slot = root / sub / name
     slot.mkdir(parents=True)
     (slot / "f.bin").write_bytes(b"x" * size)
+    _age(slot / "f.bin", age)
     _age(slot, age)
     return slot
 
@@ -226,14 +227,14 @@ def test_sweep_tolerates_errors_and_missing_folders(tmp_path, monkeypatch, caplo
     _slot(tmp_path, "a", 1, age=9 * HOUR)
     _slot(tmp_path, "b", 1, age=9 * HOUR)
 
-    def boom(path):
+    def boom(self, missing_ok=False):
         raise PermissionError("denied")
 
-    monkeypatch.setattr(server_files.shutil, "rmtree", boom)
+    monkeypatch.setattr(Path, "unlink", boom)
     with caplog.at_level("WARNING"):
         server_files.sweep_old_files(tmp_path, NOW)
-    assert "Не удалось удалить" in caplog.text
-    assert (tmp_path / "uploads" / "a").exists()
+    assert caplog.text.count("Не удалось удалить") == 2  # both files tried, neither stopped it
+    assert (tmp_path / "uploads" / "a" / "f.bin").exists()
 
 
 def test_sweep_uses_a_custom_downloads_name_but_not_a_path(tmp_path):
@@ -242,14 +243,142 @@ def test_sweep_uses_a_custom_downloads_name_but_not_a_path(tmp_path):
     server_files.sweep_old_files(tmp_path, NOW, "got")
     assert not (tmp_path / "got" / "old").exists()
     assert (tmp_path / "downloads" / "old").exists()
-    server_files.sweep_old_files(tmp_path, NOW, "../x")  # falls back to downloads
-    assert not (tmp_path / "downloads" / "old").exists()
+    for bad in ("../x", "D:x", "", "."):  # not a plain name: nothing but uploads is swept
+        server_files.sweep_old_files(tmp_path, NOW, bad)
+    assert (tmp_path / "downloads" / "old").exists()
 
 
+def test_sweep_judges_each_file_not_the_folder(tmp_path):
+    export = tmp_path / "downloads" / "export"
+    export.mkdir(parents=True)
+    fresh = export / "fresh.json"
+    fresh.write_text("x")
+    stale = export / "stale.json"
+    stale.write_text("x")
+    _age(fresh, HOUR)
+    _age(stale, 9 * HOUR)
+    _age(export, 9 * HOUR)  # the folder itself looks old
+    nested = export / "a" / "b"
+    nested.mkdir(parents=True)
+    (nested / "old.bin").write_text("x")
+    _age(nested / "old.bin", 9 * HOUR)
+    _age(nested, 9 * HOUR)
+    _age(export / "a", 9 * HOUR)
+    new_empty = tmp_path / "downloads" / "just-made"
+    new_empty.mkdir()
+    _age(new_empty, 60)
+
+    server_files.sweep_old_files(tmp_path, NOW)
+
+    assert fresh.exists() and export.exists()
+    assert not stale.exists()
+    assert not (export / "a").exists()  # emptied and old: gone
+    assert new_empty.exists()  # empty but young: kept
+
+
+def test_sweep_leaves_a_linked_folder_and_what_it_points_to(tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    precious = outside / "sub" / "p.txt"
+    precious.write_text("x")
+    _age(precious, 9 * HOUR)
+    folder = tmp_path / "root" / "downloads"
+    folder.mkdir(parents=True)
+    (folder / "linkdir").symlink_to(outside, target_is_directory=True)
+    server_files.sweep_old_files(tmp_path / "root", NOW + 10**6)  # everything is old
+    assert precious.exists()
+
+
+def test_quota_sweeps_only_uploads(tmp_path):
+    _slot(tmp_path, "old", 1, age=9 * HOUR, sub="downloads")
+    _slot(tmp_path, "old", 1, age=9 * HOUR)
+    assert server_files.upload_quota_problem(tmp_path, NOW) is None
+    assert not (tmp_path / "uploads" / "old").exists()
+    assert (tmp_path / "downloads" / "old").exists()
+
+
+@pytest.mark.parametrize(
+    "name,ok",
+    [("downloads", True), ("my-dl", True), ("D:x", False), ("C:", False), ("a:b", False),
+     ("a/b", False), ("a\\b", False), ("..", False), (".", False), ("", False)],
+)
+def test_plain_name(name, ok):
+    assert server_files.plain_name(name) is ok
+
+
+# --- downloads only into the downloads folder -----------------------------------
+
+
+def test_confined_download_path_keeps_only_the_file_name(tmp_path):
+    root = tmp_path / "files"
+    want = str(root / "downloads" / "x.ogg")
+    for raw in ("x.ogg", "a/b/x.ogg", "../../x.ogg", "/etc/x.ogg", "a\\b\\x.ogg", str(want)):
+        assert server_files.confined_download_path(raw, "d.ogg", root, "downloads") == want, raw
+    # a name that is not a name falls back to the tool's own default name
+    for raw in ("..", "dir/..", "D:"):
+        got = server_files.confined_download_path(raw, "voice.ogg", root, "downloads")
+        assert got == str(root / "downloads" / "voice.ogg"), raw
+    # nothing to confine: blank (upstream's default is in the same folder) or no folder at all
+    assert server_files.confined_download_path(None, "d", root, "downloads") is None
+    assert server_files.confined_download_path("  ", "d", root, "downloads") == "  "
+    assert server_files.confined_download_path("a/x", "d", None, "downloads") == "a/x"
+
+
+def test_root_named_like_the_download_folder_is_refused(tmp_path):
+    assert server_files.download_folder_problem(tmp_path / "files", "downloads") is None
+    assert server_files.download_folder_problem(tmp_path / "Downloads", "downloads")
+    assert server_files.download_folder_problem(tmp_path / "uploads", "downloads")
+    assert server_files.download_folder_problem(tmp_path / "files", "a/b")
+    assert server_files.download_folder_problem(tmp_path / "files", "")
+
+
+def test_http_start_refuses_a_root_named_like_the_download_folder(tmp_path):
+    done = _start(tmp_path, TELEGRAM_ALLOWED_ROOTS=str(tmp_path / "downloads"), **_HTTP)
+    assert done.returncode == 1 and "как папка скачанных файлов" in done.stderr
+    ok = _start(tmp_path, TELEGRAM_ALLOWED_ROOTS=str(tmp_path / "files"),
+                TELEGRAM_DOWNLOAD_SUBDIR="", **_HTTP)
+    assert ok.returncode == 0, ok.stderr
+    bad = _start(tmp_path, TELEGRAM_ALLOWED_ROOTS=str(tmp_path / "files"),
+                 TELEGRAM_DOWNLOAD_SUBDIR="x/y", **_HTTP)
+    assert bad.returncode == 1
+
+
+_CONFINE = """
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from telegram_mcp_ag import server
+
+root = Path(sys.argv[1]).resolve()
+root.mkdir(parents=True, exist_ok=True)
+server._runtime.SERVER_ALLOWED_ROOTS = [root]
+server._confine_downloads_to_folder()
+from telegram_mcp.tools import media, messages
+
+ctx = SimpleNamespace(session=None)
+out = {}
+for key, fn in (("media", media._resolve_writable_file_path),
+                ("messages", messages._resolve_writable_file_path)):
+    got, err = asyncio.run(fn(raw_path="deep/er/out.json", default_filename="d.json",
+                              ctx=ctx, tool_name="export_chat_history"))
+    out[key] = [str(got.relative_to(root)) if got else None, err]
+print(json.dumps(out))
+"""
+
+
+def test_every_tool_module_resolves_into_the_download_folder(tmp_path):
+    done = _run(_CONFINE, _env(tmp_path, **_HTTP), str(tmp_path / "files"))
+    assert done.returncode == 0, done.stderr
+    out = json.loads(done.stdout.strip().splitlines()[-1])
+    expect = os.path.join("downloads", "out.json")
+    assert out == {"media": [expect, None], "messages": [expect, None]}
 def test_cleanup_loop_runs_at_start_then_repeats_and_survives_errors(tmp_path):
     calls = []
 
-    def fake_sweep(root, now, subdir):
+    def fake_sweep(root, now, subdir, uploads_only=False):
         calls.append(root)
         if len(calls) == 1:
             raise OSError("boom")
