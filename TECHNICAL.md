@@ -332,13 +332,15 @@ Telegram падают с ошибкой `host client may be unreachable`. Сес
 3. Коннектор появится в веб-чате, мобильных приложениях, Claude Desktop, Cowork и
    Claude Code под той же учётной записью: в сессиях вкладки Code в Claude Desktop
    (локальных и по SSH), в `claude` в терминале после входа в claude.ai (`/login`) и в
-   сессиях Remote Control. Отдельная запись в конфиге Claude Code не нужна.
+   сессиях Remote Control. Во вкладке Code он работает, только пока открыт компьютер с
+   Claude Desktop (см. ограничение выше).
 
 Поле дополнительных заголовков в настройках коннектора для этого сервера не нужно: ключ
 уже передаётся способом входа API key.
 
 Цена — вызовы идут через облако Anthropic и публичный адрес даже с той же машины: если
-сломается обратный прокси, DNS или сертификат, Telegram пропадёт у всех клиентов Claude.
+сломается обратный прокси, DNS или сертификат, Telegram пропадёт у всех клиентов, которые
+подключены через коннектор.
 По приватности разницы почти нет: результаты инструментов в любом случае уходят модели в
 облако Anthropic.
 
@@ -399,7 +401,7 @@ claude mcp add --transport http telegram-mcp-ag http://127.0.0.1:8765/mcp \
 
 Скрыть коннектор в Claude Code на этой машине:
 
-- **`claude` в терминале** — `deniedMcpServers` в `~/.claude/settings.json`:
+- **`claude` в терминале и Remote Control** — `deniedMcpServers` в `~/.claude/settings.json`:
   `[{"serverUrl": "https://<домен>/*"}]`.
 - **Сессии вкладки Code в Claude Desktop** (локальные и по SSH) получают коннекторы от
   самого приложения, `deniedMcpServers` на них не действует (проверено на Claude Desktop
