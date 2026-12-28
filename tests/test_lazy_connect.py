@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 
+import pytest
 from telethon.crypto import AuthKey
 from telethon.sessions import StringSession
 
@@ -510,6 +511,13 @@ TelegramClient.__call__ = fake_call
 
 def handlers(client):
     return [h for h in client.list_event_handlers() if h[1].__class__.__name__ == "Raw"]
+
+# What a tool call does: connect (or retry the folders), then check the chat.
+async def call(label="work"):
+    await connections.ensure_account_ready(label)
+    return sorted(folder_allowlist.allowed_chat_ids(label))
+
+folder_allowlist._REFRESH_MIN_INTERVAL = 0.2
 """
 
 
@@ -521,13 +529,14 @@ def test_login_in_the_chat_attaches_one_folder_handler_and_reads_the_folders():
 async def main():
     await server._activate_reading_tools()
     client = runtime.clients["default"]
-    return {
+    out = {
         "handlers": len(handlers(client)),
-        "allowed": sorted(folder_allowlist.allowed_chat_ids("default")),
-        "requests": requests,
+        "allowed": await call("default"),
         "ready": connections.is_ready("default"),
-        "pending": sorted(connections._folders_pending),
     }
+    await asyncio.sleep(0.4)  # long enough for a stray retry to show up
+    out["requests"] = requests
+    return out
 
 print(json.dumps(asyncio.run(main())))
 """
@@ -536,7 +545,32 @@ print(json.dumps(asyncio.run(main())))
     assert result["handlers"] == 1
     assert result["allowed"] == [-5]
     assert result["requests"] == ["GetDialogFiltersRequest"]
-    assert result["ready"] is True and result["pending"] == []
+    assert result["ready"] is True
+
+
+def test_a_folder_read_that_fails_at_the_login_in_the_chat_is_retried():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+outcomes.append(ConnectionError("network"))
+
+async def main():
+    await server._activate_reading_tools()
+    out = {"at_login": sorted(folder_allowlist._members["default"])}
+    await asyncio.sleep(0.3)
+    out["next_call"] = await call("default")
+    out["requests"] = len(requests)
+    return out
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    assert _run(script, accounts=(), TELEGRAM_ALLOWED_FOLDERS="3") == {
+        "at_login": [],
+        "next_call": [-5],
+        "requests": 2,
+    }
 
 
 def test_activating_twice_does_not_attach_a_second_folder_handler():
@@ -578,68 +612,124 @@ print(json.dumps({
     assert result["allowed"] == [-5]
 
 
-def test_a_failed_folder_read_is_retried_on_the_next_call_but_not_in_a_storm():
+def test_a_failed_folder_read_recovers_with_one_more_request():
     script = (
         _PREAMBLE
         + _REAL_FOLDERS
         + """
-outcomes.append(RuntimeError("network"))
+outcomes.append(ConnectionError("network"))
 
 async def main():
-    out = {}
-    out["first"] = await connections.ensure_account_ready("work")
-    out["pending_after_first"] = sorted(connections._folders_pending)
-    out["allowed_after_first"] = sorted(folder_allowlist.allowed_chat_ids("work"))
-    # Immediately again: upstream's minimal gap has not passed, no new request.
-    await connections.ensure_account_ready("work")
-    out["requests_in_gap"] = len(requests)
+    out = {"first": await call()}
+    # The check above made upstream schedule its retry. The gap is over, but ours
+    # must not start next to it, however many calls come.
     folder_allowlist._refresh_not_before["work"] = 0.0
-    await connections.ensure_account_ready("work")
-    out["requests_after_gap"] = len(requests)
-    out["pending_after_retry"] = sorted(connections._folders_pending)
-    out["allowed_after_retry"] = sorted(folder_allowlist.allowed_chat_ids("work"))
-    # Loaded: no more reads on later calls.
-    await connections.ensure_account_ready("work")
-    out["requests_final"] = len(requests)
+    await call()  # nothing has yielded yet: the retry is scheduled, not started
+    await asyncio.gather(*(call() for _ in range(5)))
+    await asyncio.sleep(0.4)
+    out["later"] = await call()
+    await asyncio.sleep(0.4)
+    out["requests"] = len(requests)
     return out
 
 print(json.dumps(asyncio.run(main())))
 """
     )
-    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
-    assert result["first"] is None
-    assert result["pending_after_first"] == ["work"] and result["allowed_after_first"] == []
-    assert result["requests_in_gap"] == 1 and result["requests_after_gap"] == 2
-    assert result["pending_after_retry"] == [] and result["allowed_after_retry"] == [-5]
-    assert result["requests_final"] == 2
+    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {
+        "first": [],
+        "later": [-5],
+        "requests": 2,
+    }
 
 
-def test_a_flood_wait_in_the_folder_read_is_retried_later_and_the_threshold_is_never_touched():
+def test_the_call_after_a_failed_folder_read_already_gets_the_chats():
+    # Upstream's own retry starts from the check that has just refused the chat; ours
+    # runs before the call, so the call is not wasted.
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+outcomes.append(ConnectionError("network"))
+
+async def main():
+    await connections.ensure_account_ready("work")  # connected, no chat checked yet
+    await connections.ensure_account_ready("work")  # inside the gap: no request
+    out = {"in_gap": len(requests)}
+    await asyncio.sleep(0.3)
+    out["next_call"] = await call()
+    out["requests"] = len(requests)
+    return out
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {
+        "in_gap": 1,
+        "next_call": [-5],
+        "requests": 2,
+    }
+
+
+def test_a_network_that_stays_down_causes_no_storm_of_folder_reads():
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+outcomes.extend(ConnectionError("network") for _ in range(1000))
+
+async def main():
+    started = time.monotonic()
+    while time.monotonic() - started < 1.0:
+        await asyncio.gather(*(call() for _ in range(5)))
+        await asyncio.sleep(0.01)
+    elapsed = time.monotonic() - started
+    out = {"in_pace": 2 <= len(requests) <= elapsed / 0.2 + 1}
+    outcomes.clear()  # the network is back
+    await asyncio.sleep(0.5)
+    out["recovered"] = await call()
+    return out
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {"in_pace": True, "recovered": [-5]}
+
+
+def test_a_flood_wait_in_the_folder_read_is_waited_out_and_the_threshold_is_never_touched():
     script = (
         _PREAMBLE
         + _REAL_FOLDERS
         + """
 client = runtime.clients["work"]
 client.flood_sleep_threshold = 60
-outcomes.append(FloodWaitError(request=None, capture=30))
+outcomes.append(FloodWaitError(request=None, capture=2))
 
 async def main():
-    await connections.ensure_account_ready("work")
-    return {
-        "thresholds": thresholds,
-        "after": client.flood_sleep_threshold,
-        "pending": sorted(connections._folders_pending),
-        "not_before_in_future": folder_allowlist._refresh_not_before["work"] > time.monotonic() + 20,
-        "allowed": sorted(folder_allowlist.allowed_chat_ids("work")),
-    }
+    out = {"first": await call()}
+    started = time.monotonic()
+    for _ in range(5):
+        await call()
+    out["calls_not_held"] = time.monotonic() - started < 0.5
+    await asyncio.sleep(1)
+    await call()
+    out["requests_during_the_wait"] = len(requests)
+    await asyncio.sleep(1.3)
+    out["after_the_wait"] = await call()
+    out["thresholds"] = thresholds
+    out["threshold_after"] = client.flood_sleep_threshold
+    return out
 
 print(json.dumps(asyncio.run(main())))
 """
     )
-    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
-    assert result["thresholds"] == [60] and result["after"] == 60
-    assert result["pending"] == ["work"] and result["allowed"] == []
-    assert result["not_before_in_future"] is True
+    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {
+        "first": [],
+        "calls_not_held": True,
+        "requests_during_the_wait": 1,
+        "after_the_wait": [-5],
+        "thresholds": [60, 60],
+        "threshold_after": 60,
+    }
 
 
 # A read that hangs (Telethon sleeping through a FloodWait): the call must not.
@@ -670,7 +760,6 @@ async def main():
     out["waited"] = time.monotonic() - started
     out["ready"] = connections.is_ready("work")
     out["allowed_during"] = sorted(folder_allowlist.allowed_chat_ids("work"))
-    out["pending_during"] = sorted(connections._folders_pending)
     # A later call does not wait for the read that is still hanging.
     started = time.monotonic()
     await connections.ensure_account_ready("work")
@@ -679,7 +768,8 @@ async def main():
     gate.set()
     await task
     out["allowed_after"] = sorted(folder_allowlist.allowed_chat_ids("work"))
-    out["pending_after"] = sorted(connections._folders_pending)
+    await asyncio.sleep(0.4)
+    out["requests"] = len(requests)
     return out
 
 print(json.dumps(asyncio.run(main())))
@@ -688,8 +778,8 @@ print(json.dumps(asyncio.run(main())))
     result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
     assert result["answer"] is None and result["ready"] is True
     assert result["waited"] < 3 and result["second_waited"] < 0.2
-    assert result["allowed_during"] == [] and result["pending_during"] == ["work"]
-    assert result["allowed_after"] == [-5] and result["pending_after"] == []
+    assert result["allowed_during"] == [] and result["allowed_after"] == [-5]
+    assert result["requests"] == 1
 
 
 def test_cancelling_the_waiting_call_does_not_cancel_the_folder_read():
@@ -714,7 +804,7 @@ async def main():
     gate.set()
     await task
     out["allowed"] = sorted(folder_allowlist.allowed_chat_ids("work"))
-    out["pending"] = sorted(connections._folders_pending)
+    out["requests"] = len(requests)
     return out
 
 print(json.dumps(asyncio.run(main())))
@@ -725,7 +815,7 @@ print(json.dumps(asyncio.run(main())))
         "cancelled_early": False,
         "done_early": False,
         "allowed": [-5],
-        "pending": [],
+        "requests": 1,
     }
 
 
@@ -753,48 +843,7 @@ print(json.dumps(asyncio.run(main())))
     assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {"tasks": 1, "requests": 1}
 
 
-def test_a_read_superseded_by_a_newer_generation_stays_pending_and_is_retried():
-    script = (
-        _PREAMBLE
-        + _REAL_FOLDERS
-        + """
-bump = []
-_inner = fake_call
-
-async def bumping_call(self, request, *args, **kwargs):
-    result = await _inner(self, request, *args, **kwargs)
-    if type(request).__name__ == "GetDialogFiltersRequest" and not bump:
-        bump.append(1)
-        folder_allowlist._queue_refresh("work")  # a folder update arrived meanwhile
-    return result
-
-TelegramClient.__call__ = bumping_call
-
-async def main():
-    client = runtime.clients["work"]
-    await folder_allowlist._load_members("work", client)
-    out = {"pending_after_stale": sorted(connections._folders_pending),
-           "allowed_after_stale": sorted(folder_allowlist.allowed_chat_ids("work"))}
-    folder_allowlist._refresh_dirty["work"] = False
-    folder_allowlist._refresh_not_before["work"] = 0.0
-    await connections.retry_folders("work")
-    out["pending_after_retry"] = sorted(connections._folders_pending)
-    out["allowed_after_retry"] = sorted(folder_allowlist.allowed_chat_ids("work"))
-    return out
-
-print(json.dumps(asyncio.run(main())))
-"""
-    )
-    result = _run(script, TELEGRAM_ALLOWED_FOLDERS="3")
-    assert result == {
-        "pending_after_stale": ["work"],
-        "allowed_after_stale": [],
-        "pending_after_retry": [],
-        "allowed_after_retry": [-5],
-    }
-
-
-def test_a_cancelled_folder_read_stays_pending():
+def test_a_folder_update_during_the_read_makes_one_follow_up_and_opens_the_chats():
     script = (
         _PREAMBLE
         + _REAL_FOLDERS
@@ -802,19 +851,111 @@ def test_a_cancelled_folder_read_stays_pending():
         + """
 async def main():
     client = runtime.clients["work"]
-    read = asyncio.ensure_future(folder_allowlist._load_members("work", client))
-    await asyncio.sleep(0.2)
-    read.cancel()
-    try:
-        await read
-    except asyncio.CancelledError:
-        pass
-    return sorted(connections._folders_pending)
+    await connections.ensure_account_ready("work")   # the read hangs, the call goes on
+    for _ in range(3):                               # updates arrive meanwhile
+        await folder_allowlist.refresh("work", client)
+    await call()
+    gate.set()
+    await asyncio.sleep(0.6)
+    out = {"allowed": await call()}
+    await asyncio.sleep(0.4)
+    out["requests"] = len(requests)
+    return out
 
 print(json.dumps(asyncio.run(main())))
 """
     )
-    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == ["work"]
+    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {"allowed": [-5], "requests": 2}
+
+
+# How a read gets cut off: Telethon cancels the pending request when the client is
+# disconnected (a forced reconnect), and the handlers of updates that are running.
+_INTERRUPTIONS = {
+    "our_read_loses_its_request": """
+    outcomes.append(asyncio.CancelledError())
+    await connections.ensure_account_ready("work")
+""",
+    "upstream_retry_loses_its_request": """
+    outcomes.extend([ConnectionError("network"), asyncio.CancelledError()])
+    await call()
+    await asyncio.sleep(0.3)
+    assert len(requests) == 2
+""",
+    "update_handler_is_cancelled": """
+    assert await call() == [-5]
+    gate.clear()
+    update = asyncio.ensure_future(folder_allowlist.refresh("work", runtime.clients["work"]))
+    await asyncio.sleep(0.3)
+    update.cancel()
+    await asyncio.wait({update})
+    assert update.cancelled()
+    gate.set()
+""",
+}
+
+
+@pytest.mark.parametrize("retried_by", ["our_retry", "upstream_check"])
+@pytest.mark.parametrize("interruption", sorted(_INTERRUPTIONS))
+def test_a_folder_read_that_was_cut_off_does_not_leave_the_account_closed(
+    interruption, retried_by
+):
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + _HANGING
+        + """
+async def main():
+    gate.set()
+"""
+        + _INTERRUPTIONS[interruption]
+        + f"""
+    before = len(requests)
+    out = {{"closed": sorted(folder_allowlist._members["work"])}}
+    await asyncio.sleep(0.3)
+    if {retried_by == "our_retry"}:
+        await connections.ensure_account_ready("work")
+    else:
+        folder_allowlist.allowed_chat_ids("work")
+        await asyncio.sleep(0.3)
+    out["reopened"] = sorted(folder_allowlist.allowed_chat_ids("work"))
+    await asyncio.sleep(0.3)
+    out["requests"] = len(requests) - before
+    return out
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {
+        "closed": [],
+        "reopened": [-5],
+        "requests": 1,
+    }
+
+
+def test_connecting_while_upstream_retries_the_startup_read_waits_for_the_folders():
+    # At start nothing is connected, so upstream's read fails, and a check made for
+    # another account schedules its retry. The connection must still end with the
+    # folders loaded, not just with a follow-up queued.
+    script = (
+        _PREAMBLE
+        + _REAL_FOLDERS
+        + """
+outcomes.append(ConnectionError("Cannot send requests while disconnected"))
+
+async def main():
+    await folder_allowlist.install("work", runtime.clients["work"])
+    folder_allowlist.allowed_chat_ids(None)
+    await asyncio.sleep(0.05)
+    assert folder_allowlist._refreshing["work"] and len(requests) == 1
+    out = {"first_call": await call()}
+    await asyncio.sleep(0.4)
+    out["requests"] = len(requests)
+    return out
+
+print(json.dumps(asyncio.run(main())))
+"""
+    )
+    assert _run(script, TELEGRAM_ALLOWED_FOLDERS="3") == {"first_call": [-5], "requests": 2}
 
 
 def test_folders_are_not_retried_without_the_setting():

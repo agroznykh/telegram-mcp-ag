@@ -174,19 +174,74 @@ def test_wait_tools_follow_the_same_selection():
         _PREAMBLE
         + """
 res = {}
-for name in ("wait_for_new_message", "wait_for_settled_message"):
+for name in ("wait_for_new_message", "wait_for_settled_message", "wait_for_chat_message"):
     res[name] = call(name, chat_id="somebody")
 print(json.dumps(res))
 """
     )
     asked = _run(script)
-    for name in ("wait_for_new_message", "wait_for_settled_message"):
+    for name in ("wait_for_new_message", "wait_for_settled_message", "wait_for_chat_message"):
         assert asked[name]["reached"] == [], name
         assert "`work`" in asked[name]["out"], name
 
     defaulted = _run(script, TELEGRAM_DEFAULT_ACCOUNT="work")
-    for name in ("wait_for_new_message", "wait_for_settled_message"):
+    for name in ("wait_for_new_message", "wait_for_settled_message", "wait_for_chat_message"):
         assert defaulted[name]["reached"] == ["work"], name
+
+
+def test_waiting_in_a_group_reads_only_the_selected_account_unless_asked_to_share():
+    # Both accounts have received a message of the same group.
+    script = """
+import asyncio, json
+from telegram_mcp_ag import server
+from telegram_mcp import runtime, runner
+from telegram_mcp.tools import events
+runtime._apply_exposed_tools_mode()
+
+connected = []
+async def connect(label, client):
+    connected.append(label)
+runner._connect_authorized_client = connect
+
+def fill():
+    events._pending_group_msgs.clear()
+    for label, message_id in (("personal", 1), ("work", 2)):
+        events._pending_group_msgs[(label, -5)] = [{"message_id": message_id, "text": label}]
+
+async def wait(**kwargs):
+    out = await runtime.mcp._tool_manager._tools["wait_for_chat_message"].fn(
+        chat_id=-5, timeout=0.1, **kwargs
+    )
+    try:
+        return json.loads(out)
+    except ValueError:
+        return out
+
+async def main():
+    res = {}
+    fill()
+    res["asked"] = await wait()
+    res["asked_shared"] = await wait(shared_queue=True)
+    res["connected_by_questions"] = list(connected)
+    res["work"] = await wait(account="Work")
+    res["work_again"] = await wait(account="work")
+    res["left"] = sorted(label for label, _ in events._pending_group_msgs)
+    fill()
+    shared = [await wait(account="work", shared_queue=True) for _ in range(2)]
+    res["shared"] = sorted(hit["account"] for hit in shared)
+    res["connected"] = connected
+    return res
+
+print(json.dumps(asyncio.run(main())))
+"""
+    result = _run(script)
+    assert "`work`" in result["asked"] and "`work`" in result["asked_shared"]
+    assert result["connected_by_questions"] == []
+    assert result["work"]["message_id"] == 2 and "account" not in result["work"]
+    assert result["work_again"]["event"] is False and result["left"] == ["personal"]
+    assert result["shared"] == ["personal", "work"]
+    # Even the shared queue only reads what has already arrived: nobody else is connected.
+    assert result["connected"] == ["work"]
 
 
 def test_every_account_tool_is_behind_the_selection_in_every_mode():
