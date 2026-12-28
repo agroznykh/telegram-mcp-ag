@@ -41,6 +41,8 @@ EXPECTED_HIDDEN = {
     "view_video",
     "prepare_upload",
     "prepare_media_stream",
+    "preview_sticker",
+    "get_media_download",
 }
 
 EXPECTED_READ_ONLY_TOOLS = {
@@ -88,10 +90,13 @@ EXPECTED_READ_ONLY_TOOLS = {
     "get_pinned_messages",
     "get_privacy_settings",
     "get_quick_replies",
+    "get_read_status",
     "get_recent_actions",
     "get_scheduled_messages",
     "get_send_as",
+    "get_sticker_pack",
     "get_sticker_sets",
+    "get_sticker_sheet",
     "get_user_photos",
     "get_user_status",
     "inspect_document",
@@ -117,6 +122,7 @@ EXPECTED_READ_ONLY_TOOLS = {
     "search_public_chats",
     "search_public_posts",
     "transcribe_voice_messages",
+    "wait_for_chat_message",
     "wait_for_new_message",
     "wait_for_settled_message",
 }
@@ -227,6 +233,12 @@ def test_hidden_tools_stay_hidden_in_all_mode():
     assert not EXPECTED_HIDDEN & set(_probe("all")["tools"])
 
 
+def test_starting_a_media_download_by_hand_does_not_bring_back_its_status_tool():
+    # Repeating start_media_download returns the status of the same job.
+    tools = set(_probe("read-only+start_media_download")["tools"])
+    assert tools == set(EXPECTED_READ_ONLY_TOOLS) | {"start_media_download"}
+
+
 def test_write_tools_are_absent_in_read_only_mode():
     tools = set(_probe("read-only")["tools"])
     assert not {
@@ -272,22 +284,27 @@ def test_session_lock_can_be_set_back_to_exclusive():
 
 
 _FOLDER_NAMES_PROBE = """
-import json
-from telegram_mcp_ag import server, connections
+import inspect, json
 from telegram_mcp import folder_allowlist as folders
-names = ["_load_members", "_log_unreadable", "_generations", "_refreshing",
-         "_refresh_not_before", "_FOLDER_UPDATES", "refresh", "install", "is_configured", "allowed_chat_ids"]
+upstream_refresh = folders.refresh
+from telegram_mcp_ag import server, connections
+names = ["_failed_reads", "_retries", "_refreshing", "_refresh_not_before", "_FOLDER_UPDATES",
+         "refresh", "install", "is_configured", "allowed_chat_ids"]
 print(json.dumps({
     "missing": [n for n in names if not hasattr(folders, n)],
-    "wrapped": getattr(folders._load_members, "_ag_watched", False),
-    "log": folders._log_unreadable.__name__,
+    "types": [type(getattr(folders, n, None)).__name__ for n in names[:4]],
+    "signatures": [list(inspect.signature(f).parameters) for f in (upstream_refresh, folders.install)],
+    "wraps_upstream": connections._upstream_refresh is upstream_refresh,
+    "installed": folders.refresh is connections._refresh_marking_interrupted,
 }))
 """
 
 
-def test_folder_allowlist_names_we_wrap_exist_and_the_wrapper_is_installed():
-    # connections.py wraps upstream's private folder read and reads its state; a new
-    # pin that renames any of this must fail here, not silently at a user's chats.
+def test_folder_allowlist_names_we_rely_on_exist_and_our_refresh_is_installed():
+    # connections.py reads upstream's private state of folder reads and wraps `refresh`;
+    # a new pin that renames any of this must fail here, not silently at a user's chats.
+    # That upstream itself calls the wrapped `refresh` is checked by behaviour in
+    # test_lazy_connect.py (reads cut off in its retry and in its update handler).
     env = {
         **os.environ,
         "TELEGRAM_API_ID": "1",
@@ -304,8 +321,10 @@ def test_folder_allowlist_names_we_wrap_exist_and_the_wrapper_is_installed():
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout.strip().splitlines()[-1]) == {
         "missing": [],
-        "wrapped": True,
-        "log": "log_unreadable",
+        "types": ["dict", "dict", "dict", "dict"],
+        "signatures": [["label", "client"], ["label", "client"]],
+        "wraps_upstream": True,
+        "installed": True,
     }
 
 

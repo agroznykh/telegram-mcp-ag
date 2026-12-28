@@ -172,7 +172,14 @@ async def list_accounts() -> str:
 
 # Upstream's wait tools take `account` but are not decorated: without it they
 # wait for events of every account. They get the same selection as the rest.
-_UNDECORATED_ACCOUNT_TOOLS = ("wait_for_new_message", "wait_for_settled_message")
+# wait_for_chat_message keeps a queue per account and reads the selected one; only an
+# explicit shared_queue=true takes messages other accounts have already received. That
+# connects no other account and polls nobody, and the answer names the source account.
+_UNDECORATED_ACCOUNT_TOOLS = (
+    "wait_for_new_message",
+    "wait_for_settled_message",
+    "wait_for_chat_message",
+)
 for _name in _UNDECORATED_ACCOUNT_TOOLS:
     _tool = mcp._tool_manager._tools.get(_name)
     if _tool is not None:
@@ -353,6 +360,11 @@ log_and_format_error = _patch_log_and_format_error()
 #                         importer. Hidden in every mode: upstream's `_local()` refuses
 #                         requests that came through a proxy and it needs a file grant
 #                         from the operator, so a cloud client cannot use it.
+#   preview_sticker       takes `save_path` and writes the sticker to disk, like open_photo.
+#   get_media_download    the status of a job of start_media_download, which is not
+#                         read-only, so by default there is never a job to ask about.
+#                         With start_media_download switched on by hand, repeating the
+#                         same call returns the status of the running or finished job.
 _HIDDEN_UPSTREAM_TOOLS = frozenset(
     {
         "transcribe_voice",
@@ -362,6 +374,8 @@ _HIDDEN_UPSTREAM_TOOLS = frozenset(
         "view_video",
         "prepare_upload",
         "prepare_media_stream",
+        "preview_sticker",
+        "get_media_download",
     }
 )
 
