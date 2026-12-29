@@ -313,10 +313,51 @@ def _relogin_user_message(error: BaseException) -> Optional[str]:
     return _connections.lost_text(label, kind, state.deleted)
 
 
+# Upstream's own log line is the same for every failure ("see the returned stable
+# error code"), so afterwards the log cannot tell what broke. This adds one line
+# with the reason. The exception's text stays out of it: Telethon puts ids, phone
+# numbers and request contents there. The class, Telegram's constant name and the
+# place in the code are enough to find the cause.
+_LOGGED_FRAMES = 4
+
+
+def _failure_summary(function_name: str, error: BaseException) -> str:
+    parts = [
+        f"tool={function_name}",
+        f"account={_connections.label_for_call() or '-'}",
+        f"error={type(error).__name__}",
+    ]
+    if isinstance(error, RPCError):
+        parts.append(f"telegram={_telegram_error_code(error)}")
+    seconds = getattr(error, "seconds", None)
+    if isinstance(seconds, int):
+        parts.append(f"wait={seconds}s")
+    cause = error.__cause__ or error.__context__
+    if cause is not None:
+        parts.append(f"cause={type(cause).__name__}")
+    frames = traceback.extract_tb(error.__traceback__)[-_LOGGED_FRAMES:]
+    if frames:
+        # File names only: a full path would show the user's home folder.
+        place = " > ".join(f"{Path(f.filename).name}:{f.lineno}({f.name})" for f in frames)
+        parts.append(f"at={place}")
+    return " ".join(parts)
+
+
+def _log_failure(function_name: str, error: BaseException) -> None:
+    # Not failures for upstream either: a question to the user and its own rate limiter.
+    if isinstance(error, (_runtime.AliasNeedsUser, _runtime.TelegramRateLimitedError)):
+        return
+    try:
+        _runtime.logger.error("Tool failed: %s", _failure_summary(function_name, error))
+    except Exception as log_error:  # the log must never cost the user the answer
+        print(f"telegram-mcp-ag: error log failed: {type(log_error).__name__}", file=sys.stderr)
+
+
 def _patch_log_and_format_error():
     original = _runtime.log_and_format_error
 
     def patched(function_name, error, prefix=None, user_message=None, **kwargs):
+        _log_failure(function_name, error)
         if user_message is None:
             user_message = _relogin_user_message(error)
         return original(function_name, error, prefix=prefix, user_message=user_message, **kwargs)
