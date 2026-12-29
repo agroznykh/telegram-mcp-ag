@@ -7,6 +7,7 @@ from telethon.errors.rpcerrorlist import (
     AuthKeyDuplicatedError,
     AuthKeyInvalidError,
     AuthKeyUnregisteredError,
+    ChannelPrivateError,
     SessionRevokedError,
 )
 from telethon.sessions import StringSession
@@ -165,3 +166,42 @@ def test_instructions_refuse_an_unsafe_label(label):
 
     with pytest.raises(config.ConfigError):
         relogin.instructions(label)
+
+
+def _logged_failures(monkeypatch):
+    lines = []
+    monkeypatch.setattr(
+        server._runtime.logger, "error", lambda msg, *args, **kw: lines.append(msg % args)
+    )
+    return lines
+
+
+def test_failure_reason_is_logged_without_the_exception_text(monkeypatch):
+    lines = _logged_failures(monkeypatch)
+    try:
+        raise ValueError("no entity for +79990000000")
+    except ValueError as error:
+        server.log_and_format_error("get_chat", error, chat_id=123456789)
+
+    line = next(text for text in lines if text.startswith("Tool failed:"))
+    assert "tool=get_chat" in line
+    assert "error=ValueError" in line
+    assert "at=test_relogin_hint.py:" in line
+    assert "79990000000" not in "".join(lines)
+    assert "123456789" not in "".join(lines)
+
+
+def test_logged_failure_names_telegrams_refusal(monkeypatch):
+    lines = _logged_failures(monkeypatch)
+    server.log_and_format_error("get_history", _rpc_error(ChannelPrivateError))
+
+    assert any("error=ChannelPrivateError telegram=CHANNEL_PRIVATE" in text for text in lines)
+
+
+def test_broken_error_log_does_not_cost_the_answer(monkeypatch):
+    def broken(*args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(server, "_failure_summary", broken)
+
+    assert "code:" in server.log_and_format_error("get_chats", ValueError("x"))
